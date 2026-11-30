@@ -43,10 +43,9 @@ def test_attn_epilogue_catalog(monkeypatch):
         descriptor.runner(*((None,) * 7))
 
 
-def _make_t96_inputs(device):
+def _make_inputs(device, t, ng):
     import torch
 
-    t, ng = 96, 8
     # Zeroed activations keep every MX group exact: the payloads, the E8M0
     # scales and the requantized K-dimension result all stay at zero.
     x = torch.zeros((t, ng * 8, 512), dtype=torch.bfloat16, device=device)
@@ -75,7 +74,7 @@ def test_t96_attention_epilogue_on_nondefault_stream(monkeypatch):
     stream = torch.npu.Stream(device=device)
 
     with torch.npu.stream(stream):
-        out = descriptor.runner(*_make_t96_inputs(device))
+        out = descriptor.runner(*_make_inputs(device, 96, 8))
         first = out[0, 0] + 1
     stream.synchronize()
 
@@ -83,3 +82,23 @@ def test_t96_attention_epilogue_on_nondefault_stream(monkeypatch):
     assert out.dtype == torch.bfloat16
     assert first.item() == 1
     assert torch.equal(out.cpu(), torch.zeros((96, 5120), dtype=torch.bfloat16))
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("t, ng", [(8, 1), (16, 2)])
+def test_generic_pipeline_on_device(monkeypatch, t, ng):
+    """Shapes outside the single-tile fused path use the four kernel pipeline."""
+    import torch
+
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
+    device = torch.device("npu", int(os.environ.get("FLASHINFER_TEST_NPU_DEVICE", "0")))
+    torch.npu.set_device(device)
+    descriptor = get_global_registry().get(KERNEL.kernel_id)
+
+    out = descriptor.runner(*_make_inputs(device, t, ng))
+    torch.npu.synchronize()
+
+    assert out.shape == (t, 5120)
+    assert out.dtype == torch.bfloat16
+    assert torch.equal(out.cpu(), torch.zeros((t, 5120), dtype=torch.bfloat16))

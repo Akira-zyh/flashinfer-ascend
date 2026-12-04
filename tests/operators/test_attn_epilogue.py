@@ -86,6 +86,24 @@ def test_t96_attention_epilogue_on_nondefault_stream(monkeypatch):
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
+def test_t256_attention_epilogue_uses_full_cube_grid(monkeypatch):
+    import torch
+
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
+    device = torch.device("npu", int(os.environ.get("FLASHINFER_TEST_NPU_DEVICE", "0")))
+    torch.npu.set_device(device)
+    descriptor = get_global_registry().get(KERNEL.kernel_id)
+
+    out = descriptor.runner(*_make_inputs(device, 256, 8))
+    torch.npu.synchronize()
+
+    assert out.shape == (256, 5120)
+    assert out.dtype == torch.bfloat16
+    assert torch.equal(out.cpu(), torch.zeros((256, 5120), dtype=torch.bfloat16))
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
 @pytest.mark.parametrize("t, ng", [(8, 1), (16, 2)])
 def test_generic_pipeline_on_device(monkeypatch, t, ng):
     """Shapes outside the single-tile fused path use the four kernel pipeline."""

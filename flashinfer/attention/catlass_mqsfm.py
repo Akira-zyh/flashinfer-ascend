@@ -55,10 +55,12 @@ def mixed_quant_sparse_flash_mla_catlass(
     ``cmp_ratio`` is 1 or 2, ``quant_mode`` is 1, and the SDPA scale defaults to
     ``512 ** -0.5``.
 
-    The result is a fresh query-shaped tensor; outputs are not aliased with any
-    input. Unsupported metadata fails at dispatch before allocation, and the op
-    is not graph capturable because the kernel is compiled and launched at call
-    time.
+    The result is a fresh query-shaped tensor and unsupported metadata fails at
+    dispatch before allocation. The registered runner is ``CAPTURE_SAFE``:
+    prepare it with fixed argument addresses via
+    ``get_global_registry().get(kernel_id).runner.prepare(...)`` before a
+    caller-owned ``torch.npu.graph`` capture, then invoke the same call inside
+    capture. Replay reuses the prepared workspace and query-shaped output.
     """
     import torch
 

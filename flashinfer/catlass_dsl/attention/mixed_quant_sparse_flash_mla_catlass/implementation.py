@@ -9,13 +9,42 @@ from flashinfer.operators.author_api import (
     PythonKernel,
     Support,
 )
+from flashinfer.runtime import GraphCapability
+from flashinfer.runtime.schema import GraphReplaySpec
 
 from .runner import CatlassMixedQuantSparseFlashMlaRunner
 
 
+_KERNEL_ID = "catlass_dsl/attention/mixed_quant_sparse_flash_mla_catlass/Ascend950"
+_GRAPH_REPLAY = GraphReplaySpec(
+    validated_kernel_id=_KERNEL_ID,
+    validation_tests=(
+        "tests/operators/test_catlass_mqsfm.py::test_graph_capture_replay_matches_eager",
+    ),
+    validated_environment=(
+        "Ascend950DT; torch 2.10.0+cpu; torch_npu 2.10.0.post7; "
+        "CANN 9.3.0; CATLASS Python 2.3.0"
+    ),
+    strategy="none",
+    tensor_metadata=(
+        ("q", (32, 64, 512), ("bfloat16",)),
+        ("ori_kv", (16, 128, 1, 608), ("uint8",)),
+        ("cmp_kv", (8, 128, 1, 320), ("uint8",)),
+        ("cmp_sparse_indices", (32, 512), ("int32",)),
+        ("ori_block_table", (8, 64), ("int32",)),
+        ("cmp_block_table", (8, 32), ("int32",)),
+        ("cu_seqlens_q", (9,), ("int32",)),
+        ("seqused_q", (8,), ("int32",)),
+        ("seqused_ori_kv", (8,), ("int32",)),
+        ("seqused_cmp_kv", (8,), ("int32",)),
+        ("sinks", (64,), ("float32",)),
+    ),
+)
+
+
 IMPLEMENTATION = CatlassDslImplementation(
     operator=OPERATOR,
-    kernel_id="catlass_dsl/attention/mixed_quant_sparse_flash_mla_catlass/Ascend950",
+    kernel_id=_KERNEL_ID,
     target_soc="Ascend950",
     support=Support(
         dimensions={
@@ -28,6 +57,8 @@ IMPLEMENTATION = CatlassDslImplementation(
         specializations=(("tensor_contract", ("supported",)),),
         contiguous=True,
     ),
+    graph_capability=GraphCapability.CAPTURE_SAFE,
+    graph_replay=_GRAPH_REPLAY,
     source=PythonKernel(language="catlass_dsl"),
     runner_factory=CatlassMixedQuantSparseFlashMlaRunner,
 )

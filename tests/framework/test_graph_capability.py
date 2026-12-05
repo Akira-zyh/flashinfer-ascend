@@ -134,6 +134,11 @@ def test_only_proven_record_declares_capture_and_keeps_others_conservative():
     from tools.audit_graph_replay import audit_declarations
     from tests.production_inventory import LEGACY_KERNEL_IDS
 
+    capture_safe = {
+        "catlass_dsl/attention/attn_epilogue/Ascend950",
+        "catlass_dsl/attention/attn_prologue/Ascend950",
+        "catlass_dsl/attention/mixed_quant_sparse_flash_mla_catlass/Ascend950",
+    }
     registry = KernelRegistry(_builtin_descriptors())
     audit_declarations(registry.descriptors())
     assert sorted(d.kernel_id for d in registry.descriptors()) == sorted(LEGACY_KERNEL_IDS)
@@ -141,6 +146,16 @@ def test_only_proven_record_declares_capture_and_keeps_others_conservative():
         if descriptor.kernel_id == "cann/attention/single_decode_fia_v1":
             assert registry.graph_requirements(descriptor.kernel_id) == (
                 GraphCapability.NEEDS_PARAM_UPDATE, ("actual_seq_lengths_kv",),
+            )
+            assert descriptor.graph_replay.validated_kernel_id == descriptor.kernel_id
+            assert descriptor.graph_replay.validation_tests
+            restored = descriptor_from_dict(json.loads(json.dumps(descriptor.to_dict())))
+            assert restored.graph_replay == descriptor.graph_replay
+            assert restored.fingerprint == descriptor.fingerprint
+            continue
+        if descriptor.kernel_id in capture_safe:
+            assert registry.graph_requirements(descriptor.kernel_id) == (
+                GraphCapability.CAPTURE_SAFE, (),
             )
             assert descriptor.graph_replay.validated_kernel_id == descriptor.kernel_id
             assert descriptor.graph_replay.validation_tests

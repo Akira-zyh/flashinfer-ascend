@@ -28,7 +28,7 @@ q, qr, descale_qr = attn_prologue(
 )
 ```
 
-框架注册的算子 ID 为 `attention.attn_prologue`，后端实现 ID 为 `catlass_dsl/attention/attn_prologue/Ascend950`。实现使用 JIT，注册为 `NOT_CAPTURABLE`。
+框架注册的算子 ID 为 `attention.attn_prologue`，后端实现 ID 为 `catlass_dsl/attention/attn_prologue/Ascend950`。实现使用 JIT，注册为 `CAPTURE_SAFE`。
 
 ## 形状与约束
 
@@ -103,6 +103,7 @@ return q, qr, descale_qr
 ## 执行与内存
 
 - `prepare_attn_prologue` 在准备时的流上复用张量绑定和 launch 参数，重复执行覆盖同一组输出。复用期间保持输入存储、索引和权重固定。直接调用算子时各次输出独立。
+- 图录制前在同一 capture stream 上调用 `prepare_attn_prologue`；`torch.npu.graph` 区域只录制 prepared launch，不执行 planning、编译、DLPack 绑定或 allocation。capture 与 replay 期间保持全部输入地址不变。
 - 每卡在设备全局内存缓存最近使用的一组已重排权重及其绑定。单条 950DT 路径约占 49 MiB。T=128 的 256 列 QB 排布与通用路径共用，其他 950DT 形状使用 128 列 QB 排布，混用时按需缓存。任一源权重释放后移除缓存，权重版本或执行流变化时重新排布。没有版本计数的 inference tensor 每次重新排布。
 - Ascend 950 DT 使用 32 个 Cube 和 64 个 Vector 时，`T=97–1024` 可使用 950DT 专用分块路径。通用路径按运行时行数处理其余形状，`T=81–96` 且使用 28 个 Cube 时可选用专用 QB 权重排布。
 - 950DT 固定分块路径从 ND 激活直接搬入 Cube L1。首投影的激活、权重和 scale 双缓冲共占 495 KiB Cube L1，同一组核复用该空间。尾组按有效行读取激活。QB 的末块按 16 行对齐，投影工作区按 128 行取整。补零使用独立 UB 空间，避免覆盖上一组仍在写回的 RoPE 输出。RoPE 与 KV cache 仅处理有效行。L2 由硬件自动管理。

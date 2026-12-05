@@ -8,6 +8,7 @@ from flashinfer.runtime import (
     Backend, CompileMode, DispatchError, GraphCapability, HardwareSignature,
     dispatch, get_global_registry,
 )
+from flashinfer.npu import graph_requirements
 from tests.inventory.attn_prologue import KERNELS as ATTN_PROLOGUE_KERNELS
 
 
@@ -17,7 +18,8 @@ def test_attn_prologue_catalog(monkeypatch):
     descriptor = get_global_registry().get(kernel.kernel_id)
     assert descriptor.backend == Backend.CATLASS_DSL
     assert descriptor.compile_mode == CompileMode.JIT
-    assert descriptor.graph_capability == GraphCapability.NOT_CAPTURABLE
+    assert descriptor.graph_capability == GraphCapability.CAPTURE_SAFE
+    assert graph_requirements(kernel.kernel_id) == (GraphCapability.CAPTURE_SAFE, ())
     assert descriptor.source.locator == "catlass_dsl/attention/attn_prologue/attn_prologue.py"
     assert dispatch(
         kernel.smoke_signature, HardwareSignature("Ascend950", 28), kernel_id=kernel.kernel_id
@@ -168,3 +170,38 @@ def test_attention_prologue_on_nondefault_stream(monkeypatch, npu_device, tokens
     expected_cache[::2] = torch.cat((payload, scale))
     assert torch.equal(first_cache, cache)
     torch.testing.assert_close(cache.cpu(), expected_cache, rtol=0, atol=0)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_graph_capture_replay_matches_eager(monkeypatch, npu_device):
+    import torch
+
+    from flashinfer.catlass_dsl.attention.attn_prologue import attn_prologue as operator
+
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
+    descriptor = get_global_registry().get(ATTN_PROLOGUE_KERNELS[0].kernel_id)
+    stream = torch.npu.Stream(device=npu_device)
+    with torch.npu.stream(stream):
+        inputs = _make_attn_prologue_inputs(npu_device, 96)
+        prepared = descriptor.runner.prepare(*inputs)
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(
+            graph, stream=stream, auto_dispatch_capture=False
+        ):
+            captured = descriptor.runner(*inputs)
+        stream.synchronize()
+        assert all(left is right for left, right in zip(captured, prepared.outputs))
+
+        inputs[0].view(torch.uint8).fill_(0x20)
+        cache = inputs[-1].view(torch.uint8).view(-1, 544)[:192]
+        cache.fill_(0xA4)
+        expected = operator.attn_prologue(*inputs)
+        expected_cache = cache.clone()
+        cache.fill_(0xA4)
+        graph.replay()
+        stream.synchronize()
+
+    for actual, reference in zip(captured, expected, strict=True):
+        assert torch.equal(actual, reference)
+    assert torch.equal(cache, expected_cache)

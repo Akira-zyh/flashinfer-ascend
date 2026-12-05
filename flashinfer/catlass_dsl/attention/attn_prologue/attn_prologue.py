@@ -2726,7 +2726,10 @@ class PreparedAttnPrologue:
         artifact, = _artifacts(arguments, ((kernel, operands),), tokens, stream.device.index, small_qb=small_qb)
         self.kernel_names = (kernel.__name__,)
         self._launches = ((artifact, tuple(arguments[name] for name in operands), cube),)
-        self._queued_launches = None
+        self._queued_launches = tuple(
+            _bind_launch(artifact, arguments, block_num=blocks)
+            for artifact, arguments, blocks in self._launches
+        )
         scale = tensors["sqr_mx"].view(torch.int8).reshape(-1, 20, 2)
         self.outputs = (
             tensors["q"][:tokens].view(tokens, 64, 512), tensors["qr"][:tokens], scale[:tokens]
@@ -2744,11 +2747,6 @@ class PreparedAttnPrologue:
             raise RuntimeError("prepared attn_prologue must run on its preparation stream")
         with self._lock:
             if _submit is None:
-                if self._queued_launches is None:
-                    self._queued_launches = tuple(
-                        _bind_launch(artifact, arguments, block_num=blocks)
-                        for artifact, arguments, blocks in self._launches
-                    )
                 for launch in self._queued_launches:
                     launch()
             else:
@@ -2848,6 +2846,8 @@ def prepare_attn_prologue(
     x, descale_x, wqa, wqb, wkv, sa, sb, skv, gamma_qr, gamma_kv, sin, cos, index, cache, *, norm_eps=_FIXED_EPS
 ):
     """Bind the model inputs. Keep weights and cache indices fixed while reusing this object."""
+    if torch_npu.npu.is_current_stream_capturing():
+        raise RuntimeError("prepare attention prologue outside graph capture")
     if norm_eps != _FIXED_EPS:
         raise ValueError(f"the model contract fixes norm_eps to {_FIXED_EPS}")
     tokens = _model_inputs(x, descale_x, wqa, wqb, wkv, sa, sb, skv, gamma_qr, gamma_kv, sin, cos, index, cache)

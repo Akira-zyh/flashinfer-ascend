@@ -15002,6 +15002,7 @@ def attention_run(
     return_softmax_lse,
     *,
     compile_only=False,
+    return_plan=False,
     fused_dequant=0,
     single_query_kv=0,
     grouped_window_rows=0,
@@ -15053,7 +15054,7 @@ def attention_run(
     if plan is not None:
         plan[0]()
         plan[1]()
-        return (plan[2], plan[3])
+        return (plan[2], plan[3], plan) if return_plan else (plan[2], plan[3])
     dtype = q.dtype
     if dtype not in (torch.float16, torch.bfloat16):
         raise ValueError("q must be float16 or bfloat16")
@@ -16048,10 +16049,11 @@ def attention_run(
 
     if len(_LAUNCH_PLAN) >= _PLAN_LIMIT:
         _LAUNCH_PLAN.clear()
-    _LAUNCH_PLAN[sig] = (_launch, _post, output, lse)
+    plan = (_launch, _post, output, lse)
+    _LAUNCH_PLAN[sig] = plan
     _launch()
     _post()
-    return (output, lse)
+    return (output, lse, plan) if return_plan else (output, lse)
 
 
 NOPE_BYTES = 448
@@ -16734,6 +16736,7 @@ def run(
     layout_kv="BSND",
     topk_value_mode=1,
     return_softmax_lse=False,
+    return_plan=False,
 ):
     """Run mixed-quantized MLA on the current NPU stream."""
     if int(quant_mode) != SUPPORTED_QUANT_MODE:
@@ -16973,6 +16976,7 @@ def run(
         layout_q,
         layout_kv,
         bool(return_softmax_lse),
+        return_plan=bool(return_plan),
         fused_dequant=fused,
         single_query_kv=single_query_kv,
         grouped_window_rows=grouped_window_rows,
@@ -16981,3 +16985,35 @@ def run(
         ori_preparation=ori_preparation,
         cmp_preparation=cmp_preparation,
     )
+
+
+class PreparedMixedQuantSparseFlashMla:
+    """Fixed inputs and launch plan for eager reuse or graph capture."""
+
+    def __init__(self, inputs, options, output, lse, plan):
+        self.inputs = inputs
+        self.options = options
+        self.output = output
+        self.lse = lse
+        self._plan = plan
+        self.stream_id = _stream_id(output.device)
+
+    def on_current_stream(self):
+        return self.stream_id == _stream_id(self.output.device)
+
+    def run(self):
+        """Launch the captured kernel and its output post-processing."""
+        self._plan[0]()
+        self._plan[1]()
+        return self.output
+
+
+def prepare_run(*args, **kwargs):
+    """Compile and bind one fixed argument set before graph capture."""
+    if torch_npu.npu.is_current_stream_capturing():
+        raise RuntimeError("prepare mixed-quant sparse MLA outside graph capture")
+    kwargs = dict(kwargs)
+    if kwargs.pop("return_plan", False):
+        raise ValueError("prepare_run owns the launch plan")
+    output, lse, plan = run(*args, **kwargs, return_plan=True)
+    return PreparedMixedQuantSparseFlashMla(args, kwargs, output, lse, plan)

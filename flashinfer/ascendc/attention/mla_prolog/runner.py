@@ -1,13 +1,12 @@
 """Runner skeleton for the DS4.1 MLA prolog native contract.
 
 The tensor order is the NativeBinding order: eleven inputs (``kv_cache`` is an
-input that the kernel updates in place when ``update_kv_cache`` is true)
-followed by the three outputs ``q_output``, ``qr`` and ``kv``. The shared
-package adapter owns device checks, layout/contiguity checks, output overlap
-and the ACLNN call. This runner preserves the cache aliasing semantics and
-forwards the ``rms_norm_eps``, ``q_head_num`` and ``update_kv_cache`` ACLNN
-attributes. ``kv`` is always passed because the ACLNN ABI has a static output
-list; the kernel writes it only when ``update_kv_cache`` is false.
+input that the kernel updates in place) followed by the two outputs
+``q_output`` and ``qr``. ``w_qb_dscale`` is the final input because the public
+facade exposes it as keyword-only. The shared package adapter owns device
+checks, layout/contiguity checks, output overlap and the ACLNN call. This
+runner preserves the cache aliasing semantics and forwards the
+``rms_norm_eps`` and ``q_head_num`` ACLNN attributes.
 """
 
 from dataclasses import dataclass
@@ -19,20 +18,17 @@ from flashinfer.jit.tensor_adapter import package_tensor_runner
 class MlaPrologRunner:
     native: object
 
-    def __call__(self, x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
-                 rope_cos, rope_sin, slot_indices, kv_cache, q_output, qr, kv,
-                 *, rms_norm_eps=1.0e-6, q_head_num=64,
-                 update_kv_cache=True):
-        # kv_cache is deliberately passed as an input: in fused mode the
-        # kernel scatters the computed rows into the caller's storage. q_output,
-        # qr and kv are fresh outputs; their order matches NativeBinding and the
-        # ACLNN signature. The kernel writes kv only when update_kv_cache is
-        # false and never touches kv_cache in that mode.
+    def __call__(self, x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,
+                 rope_sin, rope_cos, cache_index, kv_cache, w_qb_dscale,
+                 q_output, qr, *, rms_norm_eps=1.0e-6, q_head_num=64):
+        # kv_cache is deliberately passed as an input: the kernel scatters the
+        # computed rows into the caller's storage. q_output and qr are fresh
+        # outputs; their order matches NativeBinding and the ACLNN signature.
         return self.native(
-            x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
-            rope_cos, rope_sin, slot_indices, kv_cache, q_output, qr, kv,
+            x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,
+            rope_sin, rope_cos, cache_index, kv_cache, w_qb_dscale,
+            q_output, qr,
             rms_norm_eps=rms_norm_eps, q_head_num=q_head_num,
-            update_kv_cache=update_kv_cache,
         )
 
 

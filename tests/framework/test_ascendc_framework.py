@@ -482,6 +482,10 @@ def test_batch_cli_cold_build_cache_reuse_and_public_aot_jit(tmp_path):
         entry["spec"] for entry in builds[1]
     }
 
+    adapter = tmp_path / "adapter"
+    run("aclnn-adapter", ["-m", "flashinfer.aclnn.build", "--output-dir", str(adapter)])
+    environment["FLASHINFER_ACLNN_ADAPTER_PATH"] = str(adapter)
+
     from tests.support.flash_attention_acceptance import GOLDEN_SHAPES
 
     aot = []

@@ -2,11 +2,11 @@
 
 import argparse
 from contextlib import ExitStack
+import inspect
 import json
 import os
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from .catalog import cases_module, definition
@@ -19,6 +19,15 @@ def _outputs(result, count):
     if len(outputs) != count:
         raise AssertionError("operator returned the wrong number of outputs")
     return outputs
+
+
+def output_buffer_kwarg(call):
+    """Name of the first-output buffer parameter on a public entry."""
+    parameters = inspect.signature(call).parameters
+    for name in ("out", "q_out"):
+        if name in parameters:
+            return name
+    raise AssertionError("public entry has no out/q_out output buffer parameter")
 
 
 def case_output_count(operator, cases, configuration):
@@ -37,18 +46,9 @@ def case_output_count(operator, cases, configuration):
 
 
 def vendor_directory(match, aliases):
-    vendor = match.directory / "packages" / "vendors" / match.recipe.package_vendor
-    if "." not in str(vendor):
-        return str(vendor)
-    # CANN 9.2 truncates binary paths at the first dot, including python3.11.
-    alias = aliases / match.spec.fingerprint / match.recipe.package_vendor
-    alias.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        alias.symlink_to(vendor, target_is_directory=True)
-    except FileExistsError:
-        if not alias.is_symlink() or alias.resolve() != vendor.resolve():
-            raise
-    return str(alias)
+    from ..jit._wheel_vendors import runtime_vendor_directory
+
+    return str(runtime_vendor_directory(match, aliases))
 
 
 def vendor_search_path(vendors, *, replace=()):
@@ -134,7 +134,10 @@ def numerical_cases(torch, torch_npu, name, *, first_only=False, kernel_id=None,
         supplied = tuple(allocate_output(OutputSpec(tuple(t.shape), str(t.dtype).removeprefix("torch."), t.device))
                          for t in outputs)
         output_pointers = tuple(t.data_ptr() for t in supplied)
-        returned = _outputs(call(*args, out=supplied[0] if len(supplied) == 1 else supplied, **options), len(supplied))
+        returned = _outputs(call(
+            *args,
+            **{output_buffer_kwarg(call): supplied[0] if len(supplied) == 1 else supplied},
+            **options), len(supplied))
         assert all(a is b for a, b in zip(returned, supplied)), "out identity changed"
         assert output_pointers == tuple(t.data_ptr() for t in supplied), "out storage changed"
         assert pointers == tuple(t.data_ptr() for t in originals), "input storage changed"
@@ -235,7 +238,9 @@ def run(name, mode="matrix", *, kernel_id=None):
             match = packages.find(spec, descriptor=descriptor, target_soc=spec.target_soc)
             # Other variants in a full release can expose the same CANN op type.
             runner.index = AotPackageIndex(roots=(match.directory,))
-            aliases = Path(guards.enter_context(TemporaryDirectory(prefix="flashinfer-vendors-")))
+            from ..jit._wheel_vendors import vendor_temporary_directory
+
+            aliases = Path(guards.enter_context(vendor_temporary_directory("flashinfer-vendors-")))
             paths = vendor_search_path([vendor_directory(match, aliases)], replace=local_vendor_names(name))
             guards.enter_context(patch.dict(os.environ, {"ASCEND_CUSTOM_OPP_PATH": paths}))
         elif "ASCEND_CUSTOM_OPP_PATH" in os.environ:

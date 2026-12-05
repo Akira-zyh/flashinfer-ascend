@@ -13,7 +13,8 @@
  * \brief OpDef for FiMlaProlog (BF16 only, A3/arch22).
  *
  * Declares the public tensor order and dtypes; the device entry
- * fi_mla_prolog consumes the tiling/workspace contract below.
+ * fi_mla_prolog consumes the tiling/workspace contract below. The fused KV
+ * path always scatters into kv_cache, so there is no fresh kv output.
  */
 
 #include "fi_host_checks.h"
@@ -33,39 +34,37 @@ public:
             .ParamType(REQUIRED)
             .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND});
+        // ND by default; FRACTAL_NZ is the optional pre-packed physical layout
+        // of the same logical weight.
         this->Input("w_qa")
             .ParamType(REQUIRED)
             .DataType({ge::DT_BF16})
-            .Format({ge::FORMAT_ND});
-        this->Input("gamma_qa")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_BF16})
-            .Format({ge::FORMAT_ND});
+            .FormatList({ge::FORMAT_ND, ge::FORMAT_FRACTAL_NZ});
         this->Input("w_qb")
             .ParamType(REQUIRED)
             .DataType({ge::DT_INT8})
             .Format({ge::FORMAT_FRACTAL_NZ});
-        this->Input("w_qb_scale")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_BF16})
-            .Format({ge::FORMAT_ND});
         this->Input("w_kv")
             .ParamType(REQUIRED)
             .DataType({ge::DT_BF16})
-            .Format({ge::FORMAT_ND});
-        this->Input("gamma_kv")
+            .FormatList({ge::FORMAT_ND, ge::FORMAT_FRACTAL_NZ});
+        this->Input("norm_weight_qa")
             .ParamType(REQUIRED)
             .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND});
-        this->Input("rope_cos")
+        this->Input("norm_weight_kv")
             .ParamType(REQUIRED)
-            .DataType({ge::DT_FLOAT})
+            .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND});
         this->Input("rope_sin")
             .ParamType(REQUIRED)
             .DataType({ge::DT_FLOAT})
             .Format({ge::FORMAT_ND});
-        this->Input("slot_indices")
+        this->Input("rope_cos")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND});
+        this->Input("cache_index")
             .ParamType(REQUIRED)
             .DataType({ge::DT_INT32})
             .Format({ge::FORMAT_ND});
@@ -73,6 +72,13 @@ public:
         // OpDef cannot express input mutation; the ACLNN parameter is an input
         // pointer. The public mutation contract needs maintainer review.
         this->Input("kv_cache")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_BF16})
+            .Format({ge::FORMAT_ND});
+        // Required per-output-channel dequantization scale for the INT8 w_qb.
+        // The public facade exposes it as keyword-only, so it is the last
+        // native input.
+        this->Input("w_qb_dscale")
             .ParamType(REQUIRED)
             .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND});
@@ -84,25 +90,12 @@ public:
         // tiling validates it and threads it through the tiling payload; the
         // kernel ABI gains no new scalar parameter.
         this->Attr("q_head_num").AttrType(OPTIONAL).Int(64);
-        // true (default): fused behavior, the kernel scatters the KV row into
-        // kv_cache and leaves the kv output unwritten (no extra GM write on
-        // the fused path). false: kv_cache and slot_indices are ignored and
-        // the same [t,512] BF16 row is written to the kv output instead.
-        // Host tiling threads it through the tiling payload (no device scalar).
-        this->Attr("update_kv_cache").AttrType(OPTIONAL).Bool(true);
         this->Output("q_output")
             .ParamType(REQUIRED)
             .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND});
         // Required second output: BF16 q_norm(wq_a(x)), [t,1280] ND.
         this->Output("qr")
-            .ParamType(REQUIRED)
-            .DataType({ge::DT_BF16})
-            .Format({ge::FORMAT_ND});
-        // BF16 [t,512] KV row. Declared in both modes because the ACLNN ABI
-        // has a static output list; update_kv_cache decides whether it is
-        // written. With true the buffer is allocated but never touched.
-        this->Output("kv")
             .ParamType(REQUIRED)
             .DataType({ge::DT_BF16})
             .Format({ge::FORMAT_ND});

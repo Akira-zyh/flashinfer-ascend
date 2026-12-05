@@ -14,6 +14,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 
 from flashinfer.runtime import SchemaError
 
@@ -139,6 +140,24 @@ def _cmake_value(value):
     return "[" + marker + "[" + str(value) + "]" + marker + "]"
 
 
+def available_build_cpus():
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+
+
+def ascendc_build_jobs():
+    """Per-package CMake concurrency for device variants."""
+    value = os.environ.get("FLASHINFER_ASCENDC_BUILD_JOBS")
+    if value is None:
+        return min(10, available_build_cpus())
+    try:
+        jobs = int(value)
+    except ValueError as error:
+        raise SchemaError("FLASHINFER_ASCENDC_BUILD_JOBS must be a positive integer") from error
+    if jobs < 1:
+        raise SchemaError("FLASHINFER_ASCENDC_BUILD_JOBS must be a positive integer")
+    return jobs
+
+
 def compile_recipe(spec, resolved: ResolvedBuildRecipe, toolchain: AscendCToolchain, directory: Path):
     """Compile either implementation from a frozen recipe; owns no cache or loader."""
     recipe = resolved.recipe
@@ -240,11 +259,12 @@ def compile_recipe(spec, resolved: ResolvedBuildRecipe, toolchain: AscendCToolch
         cmake_source = inputs / ("csrc/cmake/operator" if recipe.extra_build_files else "csrc")
         if recipe.task_type == "aicpu":
             cmake_source = inputs / "csrc/cmake/operator/aicpu"
+        parallel = "-j%d" % ascendc_build_jobs()
         commands = [
             [str(toolchain.cmake), "-S", str(cmake_source), "-B", str(scratch / "cmake"),
              "-DFI_RECIPE_FILE=" + str(request), "-DCMAKE_ASC_COMPILER=" + str(toolchain.compiler),
              "-DCMAKE_CXX_COMPILER=" + str(toolchain.host_compiler), "-DCMAKE_BUILD_TYPE=Release"],
-            [str(toolchain.cmake), "--build", str(scratch / "cmake"), "--verbose", "-j2"],
+            [str(toolchain.cmake), "--build", str(scratch / "cmake"), "--verbose", parallel],
         ]
         if recipe.output_kind == "op_package":
             commands[0] += ["-DASCEND_CANN_PACKAGE_PATH=" + str(toolchain.cann_root),
@@ -254,13 +274,17 @@ def compile_recipe(spec, resolved: ResolvedBuildRecipe, toolchain: AscendCToolch
                 "-DCMAKE_INSTALL_PREFIX=" + str(scratch / "cmake")]
             targets = ["package"] if recipe.task_type == "aicpu" else ["binary", "package"]
             commands.append([str(toolchain.cmake), "--build", str(scratch / "cmake"),
-                             "--target", *targets, "--verbose", "-j2"])
+                             "--target", *targets, "--verbose", parallel])
         with log_path.open("w", encoding="utf-8") as log:
             for command in commands:
                 log.write("command: " + json.dumps(command) + "\n")
                 log.flush()
-                result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                        check=False, timeout=600)
+                started = time.monotonic()
+                try:
+                    result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                            check=False, timeout=600)
+                finally:
+                    log.write("elapsed_seconds: %.3f\n" % (time.monotonic() - started))
                 if result.returncode:
                     raise JitCompilationError(log_path.read_text(errors="replace")[-6000:],
                         kernel_id=spec.kernel_id, spec_fingerprint=spec.fingerprint,

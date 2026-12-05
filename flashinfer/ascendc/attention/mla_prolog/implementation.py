@@ -1,11 +1,11 @@
 """Ascend C declaration for attention.mla_prolog.
 
-The public tensor contract is taken from the frozen standalone host ABI
-(``Dsv41MlaPrologArguments``; an implementation detail, not the public repo
-name) and the frozen definition. The device entry ``fi_mla_prolog``
-reconstructs the CATLASS ``UnifiedMlaPrologKernel`` Params from host tiling;
-host tiling supplies workspace offsets and the hardware sync address.
-A3 / arch22 / Ascend910C only.
+The public tensor contract is the fused DS4.1 chain: both projections, both
+RMSNorm branches, dynamic INT8 quantization, the quantized Q-B GEMM, partial
+RoPE, and an in-place scatter of the KV row into ``kv_cache``. The device entry
+``fi_mla_prolog`` reconstructs the CATLASS ``UnifiedMlaPrologKernel`` Params
+from host tiling; host tiling supplies workspace offsets and the hardware sync
+address. A3 / arch22 / Ascend910C only.
 """
 
 from flashinfer.ascendc.definition import (
@@ -19,12 +19,13 @@ from flashinfer.operators.attention.mla_prolog.operator import (
     HEAD_DIM,
     MAX_HEAD_NUM,
     MIN_HEAD_NUM,
+    MAX_CACHE_EXTENT,
+    MAX_T,
     OPERATOR,
     QUANTIZATION,
     RMS_NORM_EPS_DEFAULT,
     RMS_NORM_EPS_MAXIMUM,
     RMS_NORM_EPS_MINIMUM,
-    UPDATE_KV_CACHE_DEFAULT,
 )
 from flashinfer.operators.author_api import Support
 from flashinfer.runtime import CapabilityCase, FeatureConstraint, ShapeRange
@@ -40,11 +41,12 @@ from .runner import make_runner
 KERNEL_ID = "ascendc/attention/mla_prolog/catlass/op_package/Ascend910C"
 OP = "attention.mla_prolog"
 
-# Inputs followed by the three fresh outputs (q_output, qr, kv), in
-# NativeBinding order.
+# Inputs followed by the two fresh outputs (q_output, qr), in NativeBinding
+# order. w_qb_dscale is the final input because the public facade exposes it as
+# keyword-only.
 DTYPE_SIGNATURE = (
-    "bfloat16", "bfloat16", "bfloat16", "int8", "bfloat16", "bfloat16",
-    "bfloat16", "float32", "float32", "int32", "bfloat16", "bfloat16",
+    "bfloat16", "bfloat16", "int8", "bfloat16", "bfloat16", "bfloat16",
+    "float32", "float32", "int32", "bfloat16", "bfloat16",
     "bfloat16", "bfloat16",
 )
 
@@ -65,23 +67,25 @@ IMPLEMENTATION = AscendCImplementation(
         dtypes=("bfloat16", "int8", "float32", "int32"),
         physical_layouts=("ND", "NZ"),
         shape_ranges=(
-            ShapeRange(name="T", tensor_index=0, axis=0, minimum=1, maximum=4096),
-            ShapeRange(name="T", tensor_index=7, axis=0, minimum=1, maximum=4096),
-            ShapeRange(name="T", tensor_index=8, axis=0, minimum=1, maximum=4096),
-            ShapeRange(name="T", tensor_index=9, axis=0, minimum=1, maximum=4096),
-            ShapeRange(name="T", tensor_index=11, axis=0, minimum=1, maximum=4096),
-            ShapeRange(name="T", tensor_index=12, axis=0, minimum=1, maximum=4096),
-            # kv is [T,512] in both modes; the fused path leaves it unwritten.
-            ShapeRange(name="T", tensor_index=13, axis=0, minimum=1, maximum=4096),
+            ShapeRange(name="T", tensor_index=0, axis=0, minimum=1, maximum=MAX_T),
+            ShapeRange(name="T", tensor_index=6, axis=0, minimum=1, maximum=MAX_T),
+            ShapeRange(name="T", tensor_index=7, axis=0, minimum=1, maximum=MAX_T),
+            ShapeRange(name="T", tensor_index=8, axis=0, minimum=1, maximum=MAX_T),
+            ShapeRange(name="T", tensor_index=11, axis=0, minimum=1, maximum=MAX_T),
+            ShapeRange(name="T", tensor_index=12, axis=0, minimum=1, maximum=MAX_T),
+            ShapeRange(name="PAGES", tensor_index=9, axis=0,
+                       minimum=1, maximum=MAX_CACHE_EXTENT),
+            ShapeRange(name="ROWS", tensor_index=9, axis=1,
+                       minimum=1, maximum=MAX_CACHE_EXTENT),
             # Local Q head count for TP sharding (head_dim is fixed at 512).
             ShapeRange(name="q_head_num", tensor_index=11, axis=1,
                        minimum=MIN_HEAD_NUM, maximum=MAX_HEAD_NUM),
-            # w_qb is [q_head_num*16, 80, 16, 32] NZ and w_qb_scale is
+            # w_qb is [q_head_num*16, 80, 16, 32] NZ and w_qb_dscale is
             # [q_head_num*512]; the exact product relationship is enforced by
             # infer() and the host tiler, not expressible as a linear range.
-            ShapeRange(name="q_head_num*16", tensor_index=3, axis=0,
+            ShapeRange(name="q_head_num*16", tensor_index=2, axis=0,
                        minimum=MIN_HEAD_NUM * 16, maximum=MAX_HEAD_NUM * 16),
-            ShapeRange(name="q_head_num*512", tensor_index=4, axis=0,
+            ShapeRange(name="q_head_num*512", tensor_index=10, axis=0,
                        minimum=MIN_HEAD_NUM * HEAD_DIM,
                        maximum=MAX_HEAD_NUM * HEAD_DIM),
         ),
@@ -122,30 +126,37 @@ IMPLEMENTATION = AscendCImplementation(
     binding=NativeBinding(
         tensors=(
             _tensor("x", "input", "bfloat16", ("T", 5120)),
-            _tensor("w_qa", "input", "bfloat16", (1280, 5120)),
-            _tensor("gamma_qa", "input", "bfloat16", (1280,)),
+            # Logical [N, K]; ND by default, or FRACTAL_NZ storage (same
+            # logical shape) when the caller pre-packs the weights.
+            _tensor("w_qa", "input", "bfloat16", (1280, 5120),
+                    physical_layouts=("ND", "NZ")),
             # NZ [q_head_num*16, 80, 16, 32] INT8; N = q_head_num*512.
             _tensor("w_qb", "input", "int8", ("QH16", 80, 16, 32),
                     physical_layouts=("NZ",)),
-            _tensor("w_qb_scale", "input", "bfloat16", ("QH512",)),
-            _tensor("w_kv", "input", "bfloat16", (512, 5120)),
-            _tensor("gamma_kv", "input", "bfloat16", (512,)),
-            _tensor("rope_cos", "input", "float32", ("T", 1, 1, 64)),
+            _tensor("w_kv", "input", "bfloat16", (512, 5120),
+                    physical_layouts=("ND", "NZ")),
+            _tensor("norm_weight_qa", "input", "bfloat16", (1280,)),
+            _tensor("norm_weight_kv", "input", "bfloat16", (512,)),
             _tensor("rope_sin", "input", "float32", ("T", 1, 1, 64)),
-            _tensor("slot_indices", "input", "int32", ("T", 2)),
+            _tensor("rope_cos", "input", "float32", ("T", 1, 1, 64)),
+            _tensor("cache_index", "input", "int32", ("T", 2)),
             # The kernel writes the addressed rows of this input in place.
-            _tensor("kv_cache", "input", "bfloat16", (22594, 128, 512)),
+            # [P, B, 1, 512]: both leading extents are caller-chosen.
+            _tensor("kv_cache", "input", "bfloat16", ("PAGES", "ROWS", 1, 512)),
+            # Required per-output-channel dequantization scale for the INT8
+            # w_qb; keyword-only in the public facade, last in the native ABI.
+            _tensor("w_qb_dscale", "input", "bfloat16", ("QH512",)),
             _tensor("q_output", "output", "bfloat16", ("T", "H", 512)),
             # Required second output: BF16 q_norm(wq_a(x)); the kernel writes
             # the same normBf16 row it already materializes for quantization.
             _tensor("qr", "output", "bfloat16", ("T", 1280)),
-            # BF16 [T,512] KV row. update_kv_cache=false stores the row here
-            # instead of scattering it into kv_cache; true leaves this fresh
-            # output unwritten (no GM store on the fused path).
-            _tensor("kv", "output", "bfloat16", ("T", 512)),
         ),
         dimensions=(
-            ShapeConstraint(name="T", minimum=1, maximum=4096),
+            ShapeConstraint(name="T", minimum=1, maximum=MAX_T),
+            # kv_cache page count and token slots per page: any positive extent
+            # the int32 cache_index can address.
+            ShapeConstraint(name="PAGES", minimum=1, maximum=MAX_CACHE_EXTENT),
+            ShapeConstraint(name="ROWS", minimum=1, maximum=MAX_CACHE_EXTENT),
             ShapeConstraint(name="H", minimum=MIN_HEAD_NUM,
                             maximum=MAX_HEAD_NUM),
             # Symbols used by the dynamically shaped Q-B weight tensors; the
@@ -166,18 +177,13 @@ IMPLEMENTATION = AscendCImplementation(
             AttributeParameter(
                 "q_head_num", "int64", DEFAULT_HEAD_NUM,
                 MIN_HEAD_NUM, MAX_HEAD_NUM),
-            # true (default) keeps the fused kv_cache scatter; false writes the
-            # same row to the kv output and ignores kv_cache/slot_indices. The
-            # host tiler threads it through the tiling payload (no new kernel
-            # scalar argument). Order must match the OpDef Attr declaration.
-            AttributeParameter(
-                "update_kv_cache", "bool", UPDATE_KV_CACHE_DEFAULT),
         ),
     ),
     runner_factory=make_runner,
-    # Conservative bound for T=4096 and 24 AIC, derived from the kernel's
-    # MakeWorkspaceLayout (about 99 MiB); the exact size is host-computed.
-    workspace_bound=128 * 1024 * 1024,
+    # Declared bound at T=MAX_T for 24 AIC, from the kernel's workspace
+    # layout (3 splits * (1280 + 512) * 4 B per token + the QMM ring, about
+    # 1.42 GiB at 65536); the exact size is host-computed per call.
+    workspace_bound=1536 * 1024 * 1024,
     allow_jit_fallback=False,
 )
 

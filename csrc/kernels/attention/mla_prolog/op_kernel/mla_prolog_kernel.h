@@ -60,8 +60,7 @@ constexpr uint32_t kMinHeads = 1;
 constexpr uint32_t kHeadDim = 512;
 constexpr uint32_t kNopeDim = 448;
 constexpr uint32_t kRopeDim = 64;
-constexpr uint32_t kCacheRowsPerPage = 128;
-constexpr uint32_t kMaxT = 4096;
+constexpr uint32_t kMaxT = 65536;
 constexpr uint32_t kWorkspaceStages = 2;
 // Split-K of the S0 dual projection: K=5120 is divided into per-split extents that
 // are multiples of kProjectionSplitKTile (e.g. {1792, 1792, 1536} for 3 splits), so
@@ -212,7 +211,12 @@ using Bf16MatmulDispatch = Gemm::MmadAtlasA2Pingpong<true>;
 using Bf16L1Tile = GemmShape<128, 256, 256>;
 using Bf16L0Tile = GemmShape<128, 256, 64>;
 using Bf16A = Gemm::GemmType<bfloat16_t, layout::RowMajor>;
+// Default ND weights: stored [N, K] row-major, so B is [K, N] ColumnMajor.
 using Bf16B = Gemm::GemmType<bfloat16_t, layout::ColumnMajor>;
+// Optional pre-packed FRACTAL_NZ weights [N/16, K/16, 16, 16]: the L1 copy is a
+// fractal-box copy instead of ColumnMajor nd2nz. Selected at runtime from the
+// host tiling flag; both instantiations stay in the image.
+using Bf16NzB = Gemm::GemmType<bfloat16_t, layout::nZ>;
 using Bf16C = Gemm::GemmType<float, layout::RowMajor>;
 using Bf16BlockMmad = Gemm::Block::BlockMmad<
     Bf16MatmulDispatch, Bf16L1Tile, Bf16L0Tile, Bf16A, Bf16B, Bf16C>;
@@ -224,15 +228,16 @@ using Bf16Scheduler = Gemm::Block::GemmIdentityBlockSwizzle<3, 0>;
 // the actual block shape (block_mmad_pingpong.hpp: GetTileLayout(actual m, k),
 // mPartActual), which is exactly how the M=96 tail tile already runs on the
 // BM=128 grid, so an M=64 scheduled tile is legal with the full 128-row L1/L0
-// tile as the static capacity bound. No second BlockMmad instantiation:
+// tile as the static capacity bound. No second M-tile BlockMmad instantiation:
 // a dual instantiation was measured to inflate the kernel image (~+35KiB on
 // the .o) and add a per-launch fixed cost that regressed every T by 2.5-15%.
+// The ND/NZ B-layout pair below is the one deliberate exception (one B copy
+// per call differs, so both layouts must be compiled).
 
 struct DualProjectionKernel {
     using ElementA = typename Bf16BlockMmad::ElementA;
     using LayoutA = typename Bf16BlockMmad::LayoutA;
     using ElementB = typename Bf16BlockMmad::ElementB;
-    using LayoutB = typename Bf16BlockMmad::LayoutB;
     using ElementC = typename Bf16BlockMmad::ElementC;
     using LayoutC = typename Bf16BlockMmad::LayoutC;
 
@@ -242,15 +247,15 @@ struct DualProjectionKernel {
         GM_ADDR x;
         LayoutA layoutA;
         GM_ADDR wQa;
-        LayoutB layoutQaB;
         GM_ADDR wKv;
-        LayoutB layoutKvB;
         GM_ADDR qa;
         LayoutC layoutQaC;
         GM_ADDR kv;
         LayoutC layoutKvC;
         uint32_t projectionSplits;
         uint32_t narrowM;
+        // 1: w_qa/w_kv are BF16 FRACTAL_NZ; 0: plain ND [N, K] weights.
+        uint32_t weightNz;
     };
 
     struct Arguments {
@@ -263,6 +268,7 @@ struct DualProjectionKernel {
         GM_ADDR kv;
         uint32_t projectionSplits;
         uint32_t narrowM;
+        uint32_t weightNz;
     };
 
     static bool CanImplement(const Arguments &args)
@@ -290,9 +296,7 @@ struct DualProjectionKernel {
             args.x,
             LayoutA::template MakeLayout<ElementA>(args.qaShape.m(), args.qaShape.k()),
             args.wQa,
-            LayoutB::template MakeLayout<ElementB>(args.qaShape.k(), args.qaShape.n()),
             args.wKv,
-            LayoutB::template MakeLayout<ElementB>(args.kvShape.k(), args.kvShape.n()),
             args.qa,
             // Interleaved partial layout [t][split][dim]: one token row owns
             // kMaxProjectionSplits * n contiguous floats and split `s` of that
@@ -309,7 +313,8 @@ struct DualProjectionKernel {
                 static_cast<typename LayoutC::LongIndex>(args.kvShape.n()) *
                     kMaxProjectionSplits),
             args.projectionSplits,
-            args.narrowM};
+            args.narrowM,
+            args.weightNz};
     }
 
     template <int32_t CORE_TYPE = g_coreType>
@@ -318,6 +323,25 @@ struct DualProjectionKernel {
     template <>
     CATLASS_DEVICE void operator()<AscendC::AIC>(const Params &params)
     {
+        if (params.weightNz != 0U) {
+            RunAic<Bf16NzB>(params);
+        } else {
+            RunAic<Bf16B>(params);
+        }
+    }
+
+    // One AIC body; only the B layout differs between ND and NZ weights, and
+    // CATLASS picks the GM->L1 B copy from that layout type.
+    template <class BType>
+    CATLASS_DEVICE void RunAic(const Params &params)
+    {
+        using BlockMmad = Gemm::Block::BlockMmad<
+            Bf16MatmulDispatch, Bf16L1Tile, Bf16L0Tile, Bf16A, BType, Bf16C>;
+        using ProjLayoutB = typename BlockMmad::LayoutB;
+        const ProjLayoutB layoutQaB =
+            ProjLayoutB::template MakeLayout<ElementB>(params.qaShape.k(), params.qaShape.n());
+        const ProjLayoutB layoutKvB =
+            ProjLayoutB::template MakeLayout<ElementB>(params.kvShape.k(), params.kvShape.n());
         // Scheduler M granularity: 64 on the narrow-M rebalance tier
         // (T in (128, 192], split=1), otherwise the native L1 tile M. The
         // BlockMmad instance and its static L1/L0 capacity are unchanged;
@@ -342,7 +366,7 @@ struct DualProjectionKernel {
             (qaLoops + kvLoops) * params.projectionSplits;
 
         Arch::Resource<Arch::AtlasA2> resource;
-        Bf16BlockMmad blockMmad(resource);
+        BlockMmad blockMmad(resource);
         AscendC::GlobalTensor<ElementA> gmX;
         AscendC::GlobalTensor<ElementB> gmWQa;
         AscendC::GlobalTensor<ElementB> gmWKv;
@@ -422,7 +446,7 @@ struct DualProjectionKernel {
                     static_cast<uint64_t>(splitId) * params.qaShape.n();
                 blockMmad(
                     gmX[params.layoutA.GetOffset(offsetA)], params.layoutA,
-                    gmWQa[params.layoutQaB.GetOffset(offsetB)], params.layoutQaB,
+                    gmWQa[layoutQaB.GetOffset(offsetB)], layoutQaB,
                     gmQa[splitOffset + params.layoutQaC.GetOffset(offsetC)], params.layoutQaC,
                     actualBlockShape);
             } else {
@@ -431,7 +455,7 @@ struct DualProjectionKernel {
                     static_cast<uint64_t>(splitId) * params.kvShape.n();
                 blockMmad(
                     gmX[params.layoutA.GetOffset(offsetA)], params.layoutA,
-                    gmWKv[params.layoutKvB.GetOffset(offsetB)], params.layoutKvB,
+                    gmWKv[layoutKvB.GetOffset(offsetB)], layoutKvB,
                     gmKv[splitOffset + params.layoutKvC.GetOffset(offsetC)], params.layoutKvC,
                     actualBlockShape);
             }
@@ -476,7 +500,7 @@ struct NormQuantKernel {
         GM_ADDR qr;
         // FP32 RMSNorm epsilon applied to both the Q and the KV branch.
         float rmsNormEps;
-        // Local Q head count; w_qb_scale has headNum * kHeadDim entries.
+        // Local Q head count; w_qb_dscale has headNum * kHeadDim entries.
         uint32_t headNum;
     };
     using Arguments = Params;
@@ -1317,23 +1341,16 @@ struct RopeScatterKernel {
         uint32_t t;
         // Local Q head count: qOutput is [t, headNum, kHeadDim].
         uint32_t headNum;
-        // true (default): scatter the computed row into `cache` at the row
-        // named by `slots` (fused behavior; `kvOut` is never written).
-        // false: write the same [t,kHeadDim] BF16 row to the fresh `kvOut`
-        // output and NEVER read `slots` or read/write `cache`. The Q branch is
-        // unchanged in both modes.
-        bool updateKvCache;
-        GM_ADDR kvOut;
+        // Token slots per cache page; kv_cache is [P, cacheRows, kKv] with
+        // P/cacheRows chosen by the caller.
+        uint32_t cacheRows;
     };
     using Arguments = Params;
 
     static bool CanImplement(const Arguments &args)
     {
         return args.qOutput != nullptr && args.kv != nullptr && args.ropeCos != nullptr &&
-            args.ropeSin != nullptr &&
-            (args.updateKvCache
-                 ? args.slots != nullptr && args.cache != nullptr
-                 : args.kvOut != nullptr) &&
+            args.ropeSin != nullptr && args.slots != nullptr && args.cache != nullptr &&
             args.t > 0 && args.t <= kMaxT &&
             args.headNum >= kMinHeads && args.headNum <= kMaxHeads;
     }
@@ -1416,20 +1433,13 @@ struct RopeScatterKernel {
         AscendC::GlobalTensor<float> gmSin;
         AscendC::GlobalTensor<int32_t> gmSlots;
         AscendC::GlobalTensor<bfloat16_t> gmCache;
-        AscendC::GlobalTensor<bfloat16_t> gmKvOut;
         gmQ.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(params.qOutput));
         gmKv.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(params.kv));
         gmCos.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(params.ropeCos));
         gmSin.SetGlobalBuffer(reinterpret_cast<__gm__ float *>(params.ropeSin));
-        if (params.updateKvCache) {
-            // Fused mode: `slots`/`cache` are the only KV write target.
-            gmSlots.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(params.slots));
-            gmCache.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(params.cache));
-        } else {
-            // Diagnostic mode: `slots`/`cache` are never bound, so neither the
-            // slot scalars nor any cache row can be read or written.
-            gmKvOut.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(params.kvOut));
-        }
+        // Fused mode: `slots`/`cache` are the only KV write target.
+        gmSlots.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(params.slots));
+        gmCache.SetGlobalBuffer(reinterpret_cast<__gm__ bfloat16_t *>(params.cache));
 
         auto *pipe = GetTPipePtr();
         const int32_t inputReady[2] = {
@@ -1549,22 +1559,15 @@ struct RopeScatterKernel {
                 AscendC::RoundMode::CAST_RINT, kRopeDim);
             AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(vMte3);
             AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(vMte3);
-            if (params.updateKvCache) {
-                const int32_t page =
-                    gmSlots.GetValue(static_cast<uint64_t>(token) * 2U);
-                const int32_t row =
-                    gmSlots.GetValue(static_cast<uint64_t>(token) * 2U + 1U);
-                const uint64_t cacheRow =
-                    static_cast<uint64_t>(page) * kCacheRowsPerPage +
-                    static_cast<uint32_t>(row);
-                AscendC::DataCopy(
-                    gmCache[cacheRow * kHeadDim], rowLocal[kvSlot], kHeadDim);
-            } else {
-                // Same bytes the fused path scatters into the cache row,
-                // written to the fresh [t, kHeadDim] output instead. No slot
-                // read and no cache access happen in this branch.
-                AscendC::DataCopy(gmKvOut[kvOffset], rowLocal[kvSlot], kHeadDim);
-            }
+            const int32_t page =
+                gmSlots.GetValue(static_cast<uint64_t>(token) * 2U);
+            const int32_t row =
+                gmSlots.GetValue(static_cast<uint64_t>(token) * 2U + 1U);
+            const uint64_t cacheRow =
+                static_cast<uint64_t>(page) * params.cacheRows +
+                static_cast<uint32_t>(row);
+            AscendC::DataCopy(
+                gmCache[cacheRow * kHeadDim], rowLocal[kvSlot], kHeadDim);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE2>(slotFree[kvSlot]);
             pending[kvSlot] = true;
             AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(vMte2);

@@ -1,4 +1,4 @@
-"""Public contract tests for attention.block_indexer_rearrange (arch22/950)."""
+"""Public contract and physical-target tests for attention.block_indexer_rearrange."""
 
 import math
 
@@ -16,6 +16,7 @@ from flashinfer.operators.attention.block_indexer_rearrange.operator import (
     validate_values,
 )
 from flashinfer.operators.runtime import fake
+from flashinfer.runtime import DispatchError
 
 
 def arguments(t1=7, n2=3, block_count=8, block_size=4, causal=False, device="cpu"):
@@ -180,7 +181,7 @@ def test_case_parameters_cover_block_sizes_modes_and_heads():
 
 
 @pytest.mark.real_compile
-@pytest.mark.requires_soc("Ascend910B", "Ascend910C", "Ascend950")
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
 @pytest.mark.usefixtures("aot_runtime")
 @pytest.mark.parametrize("configuration", cases.CASE_PARAMETERS, ids=lambda c: c["name"])
 def test_accuracy(npu_runtime, configuration):
@@ -191,7 +192,7 @@ def test_accuracy(npu_runtime, configuration):
 
 
 @pytest.mark.real_compile
-@pytest.mark.requires_soc("Ascend910B", "Ascend910C", "Ascend950")
+@pytest.mark.requires_soc("Ascend910B", "Ascend910C")
 @pytest.mark.usefixtures("aot_runtime")
 def test_out_argument_reuses_supplied_buffers(npu_runtime):
     torch, torch_npu = npu_runtime
@@ -201,6 +202,14 @@ def test_out_argument_reuses_supplied_buffers(npu_runtime):
     returned = returned[0] if isinstance(returned, tuple) else returned
     assert returned.data_ptr() == out.data_ptr()
     torch.testing.assert_close(returned.cpu(), expected[0], atol=0, rtol=0)
+
+
+@pytest.mark.requires_soc("Ascend950")
+def test_a5_rejects_arch22_implementation(npu_runtime):
+    torch, torch_npu = npu_runtime
+    args, options, _ = cases.sample(torch, torch_npu, **cases.CASE_PARAMETERS[0])
+    with pytest.raises(DispatchError, match=r"SoC Ascend950|device SoC Ascend950"):
+        flashinfer.block_indexer_rearrange(*args, **options)
 
 
 @pytest.mark.real_compile

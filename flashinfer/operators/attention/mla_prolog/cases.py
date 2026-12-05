@@ -3,9 +3,8 @@
 This file mirrors the frozen BF16 materialization points of the standalone
 reference used during evolution: every public BF16 ingress, each GEMM output,
 RMSNorm output, dequantized INT8 GEMM output and each RoPE pair is rounded to
-BF16. With ``update_kv_cache=True`` the cache update is an exact scatter of the
-computed 512-value rows; with ``update_kv_cache=False`` the same rows are
-returned as the fresh ``kv`` output and the cache is untouched.
+BF16. The kernel always scatters the computed 512-value KV row into the
+``kv_cache`` row addressed by ``cache_index``; there is no fresh KV output.
 ``qr`` is the same BF16 RMSNorm row that feeds dynamic quantization, and
 ``rms_norm_eps`` parameterizes both RMSNorm branches (default ``1e-6``).
 
@@ -15,20 +14,14 @@ cache, it returns only the updated rows. Suites that cannot afford that device
 allocation must add a maintainer-approved reduced-cache test path rather than
 silently shrinking the public shape.
 
-The public entry returns ``(q_output, qr)`` in fused mode and
-``(q_output, qr, kv)`` in diagnostic mode. ``output_count`` tells the generic
-acceptance harness how many outputs a given case returns; ``TOLERANCES`` has
-one entry per declared output (q_output, qr, kv).
+The public entry returns ``(q_output, qr)``; ``TOLERANCES`` has one entry per
+declared output.
 """
 
 from .operator import (
     CACHE_PAGES, CACHE_ROWS, DEFAULT_HEAD_NUM, HEAD_DIM, HIDDEN, KV_LORA,
     MAX_T, MIN_T, NOPE_DIM, Q_LORA, ROPE_DIM, q_out_dim,
 )
-
-SENTINEL_PAGE = CACHE_PAGES - 1
-SENTINEL_ROW = CACHE_ROWS - 1
-
 
 def bf16_round(torch, value):
     """Round FP32 values to BF16 with round-to-nearest-even, returned as FP32."""
@@ -69,12 +62,12 @@ def _matmul_bf16(torch, left, right_rows):
     return bf16_round(torch, result)
 
 
-def _rms_norm_bf16(torch, value, gamma, epsilon=1.0e-6):
+def _rms_norm_bf16(torch, value, norm_weight, epsilon=1.0e-6):
     value = value.to(torch.float32)
-    gamma = gamma.to(torch.float32)
+    norm_weight = norm_weight.to(torch.float32)
     mean_square = (value * value).sum(dim=-1, dtype=torch.float32) / value.shape[-1]
     reciprocal_rms = 1.0 / torch.sqrt(mean_square + float(epsilon))
-    normalized = value * reciprocal_rms.unsqueeze(-1) * gamma
+    normalized = value * reciprocal_rms.unsqueeze(-1) * norm_weight
     if not bool(torch.isfinite(normalized).all()):
         raise ValueError("rms_norm result contains non-finite values")
     return bf16_round(torch, normalized)
@@ -131,47 +124,48 @@ def _partial_rope_bf16(torch, value, rope_cos, rope_sin):
     return result
 
 
-def golden_kv_updates(torch, x, w_kv, gamma_kv, rope_cos, rope_sin, *,
+def golden_kv_updates(torch, x, w_kv, norm_weight_kv, rope_cos, rope_sin, *,
                       row_chunk=8, rms_norm_eps=1.0e-6):
     """Compute only the 512-value cache rows materialized by the call."""
     x = bf16_round(torch, _cpu_float(x))
     w_kv = bf16_round(torch, _cpu_float(w_kv))
-    gamma_kv = bf16_round(torch, _cpu_float(gamma_kv))
+    norm_weight_kv = bf16_round(torch, _cpu_float(norm_weight_kv))
     rope_cos, rope_sin = _cpu_float(rope_cos), _cpu_float(rope_sin)
     t = x.shape[0]
     updates = torch.empty((t, KV_LORA), dtype=torch.float32)
     for begin in range(0, t, row_chunk):
         end = min(begin + row_chunk, t)
         kv = _matmul_bf16(torch, x[begin:end], w_kv)
-        kv_norm = _rms_norm_bf16(torch, kv, gamma_kv, rms_norm_eps)
+        kv_norm = _rms_norm_bf16(torch, kv, norm_weight_kv, rms_norm_eps)
         updates[begin:end] = _partial_rope_bf16(
             torch, kv_norm, rope_cos[begin:end], rope_sin[begin:end])
     return updates
 
 
-def golden(torch, x, w_qa, gamma_qa, w_qb_nz, w_qb_scale, w_kv, gamma_kv,
-           rope_cos, rope_sin, *, row_chunk=8, column_chunk=2048,
-           rms_norm_eps=1.0e-6, q_head_num=DEFAULT_HEAD_NUM):
-    """Return ``(q_output, qr, kv_updates)`` for the frozen nine-op chain.
+def golden(torch, x, w_qa, norm_weight_qa, w_qb_nz, w_qb_dscale, w_kv,
+           norm_weight_kv, rope_cos, rope_sin, *, row_chunk=8,
+           column_chunk=2048, rms_norm_eps=1.0e-6,
+           q_head_num=DEFAULT_HEAD_NUM):
+    """Return ``(q_output, qr, kv_updates)`` for the frozen fused chain.
 
     ``q_head_num`` selects the local Q head count (1..64); ``w_qb_nz`` and
-    ``w_qb_scale`` must describe ``q_head_num*512`` output channels and
+    ``w_qb_dscale`` must describe ``q_head_num*512`` output channels and
     ``qr`` never depends on it. ``kv_cache`` is not passed: the oracle returns
     the rows the kernel scatters and the caller applies them to the cache
     representation it owns.
     """
     x = bf16_round(torch, _cpu_float(x))
     w_qa = bf16_round(torch, _cpu_float(w_qa))
-    gamma_qa = bf16_round(torch, _cpu_float(gamma_qa))
-    w_qb_scale = bf16_round(torch, _cpu_float(w_qb_scale))
+    norm_weight_qa = bf16_round(torch, _cpu_float(norm_weight_qa))
+    w_qb_dscale = bf16_round(torch, _cpu_float(w_qb_dscale))
     w_kv = bf16_round(torch, _cpu_float(w_kv))
-    gamma_kv = bf16_round(torch, _cpu_float(gamma_kv))
+    norm_weight_kv = bf16_round(torch, _cpu_float(norm_weight_kv))
     rope_cos, rope_sin = _cpu_float(rope_cos), _cpu_float(rope_sin)
     q_out = q_out_dim(q_head_num)
     w_qb = unpack_weight_nz(torch, w_qb_nz.detach().to("cpu"), Q_LORA, q_out)
     t = x.shape[0]
     if t < MIN_T or t > MAX_T:
-        raise ValueError("T must be in [1, 4096]")
+        raise ValueError(f"T must be in [1, {MAX_T}]")
 
     q_output = torch.empty(
         (t, int(q_head_num), HEAD_DIM), dtype=torch.float32)
@@ -181,17 +175,17 @@ def golden(torch, x, w_qa, gamma_qa, w_qb_nz, w_qb_scale, w_kv, gamma_kv,
         end = min(begin + row_chunk, t)
         x_chunk = x[begin:end]
         qa = _matmul_bf16(torch, x_chunk, w_qa)
-        qa_norm = _rms_norm_bf16(torch, qa, gamma_qa, rms_norm_eps)
+        qa_norm = _rms_norm_bf16(torch, qa, norm_weight_qa, rms_norm_eps)
         qr[begin:end] = qa_norm
         qa_int8, qa_scale = _dynamic_quant(torch, qa_norm)
         q_raw = _quant_matmul_bf16(
-            torch, qa_int8, w_qb, qa_scale, w_qb_scale, column_chunk,
+            torch, qa_int8, w_qb, qa_scale, w_qb_dscale, column_chunk,
         ).reshape(end - begin, int(q_head_num), HEAD_DIM)
         q_output[begin:end] = _partial_rope_bf16(
             torch, q_raw, rope_cos[begin:end], rope_sin[begin:end])
 
         kv = _matmul_bf16(torch, x_chunk, w_kv)
-        kv_norm = _rms_norm_bf16(torch, kv, gamma_kv, rms_norm_eps)
+        kv_norm = _rms_norm_bf16(torch, kv, norm_weight_kv, rms_norm_eps)
         kv_updates[begin:end] = _partial_rope_bf16(
             torch, kv_norm, rope_cos[begin:end], rope_sin[begin:end])
     return q_output, qr, kv_updates
@@ -202,23 +196,20 @@ def sentinel_row(torch):
     return bf16_round(torch, values)
 
 
-def output_count(configuration):
-    """Public output count for one case: 2 fused, 3 with the kv output."""
-    return 2 if configuration.get("update_kv_cache", True) else 3
-
-
 def sample(torch, torch_npu, *, t=1, rms_norm_eps=1.0e-6,
-           q_head_num=DEFAULT_HEAD_NUM, update_kv_cache=True):
+           q_head_num=DEFAULT_HEAD_NUM, weight_layout="nd",
+           cache_pages=CACHE_PAGES, cache_rows=CACHE_ROWS):
     """Deterministic A3 input. The dense cache is allocated on the NPU.
 
-    ``q_head_num`` selects the local head count; ``w_qb``/``w_qb_scale`` are
+    ``q_head_num`` selects the local head count; ``w_qb``/``w_qb_dscale`` are
     generated at ``q_head_num*512`` output channels. ``H=64`` reproduces the
-    frozen pre-sharding inputs bit for bit. ``update_kv_cache=False`` keeps the
-    same inputs (slot_indices/cache are still passed but must be ignored) and
-    adds the oracle KV rows as the third expected output.
+    frozen pre-sharding inputs bit for bit. ``w_qb_dscale`` is passed as a
+    keyword because the public facade exposes it as keyword-only.
+    ``weight_layout="nz"`` keeps the logical [N, K] shape of ``w_qa``/``w_kv``
+    but stores them as FRACTAL_NZ; ``"nd"`` is the default path.
+    ``cache_pages``/``cache_rows`` pick the kv_cache [P, B, 1, 512] geometry;
+    the last row of the last page stays the untouched sentinel.
     """
-    if type(update_kv_cache) is not bool:
-        raise ValueError("update_kv_cache must be a bool")
     rng = torch.Generator().manual_seed(20261117 + int(t))
     dtype = torch.bfloat16
     q_out = q_out_dim(q_head_num)
@@ -228,17 +219,19 @@ def sample(torch, torch_npu, *, t=1, rms_norm_eps=1.0e-6,
 
     x = normal((t, HIDDEN), 0.05)
     w_qa = normal((Q_LORA, HIDDEN), 0.02)
-    gamma_qa = (torch.rand((Q_LORA,), generator=rng) * 0.5 + 0.75).to(dtype)
+    norm_weight_qa = (torch.rand((Q_LORA,), generator=rng) * 0.5 + 0.75).to(dtype)
     w_qb_logical = torch.randint(-4, 5, (Q_LORA, q_out), generator=rng, dtype=torch.int8)
     w_qb = pack_weight_nz(torch, w_qb_logical)
-    w_qb_scale = (torch.rand((q_out,), generator=rng) * 0.004 + 0.002).to(dtype)
+    w_qb_dscale = (torch.rand((q_out,), generator=rng) * 0.004 + 0.002).to(dtype)
     w_kv = normal((KV_LORA, HIDDEN), 0.02)
-    gamma_kv = (torch.rand((KV_LORA,), generator=rng) * 0.5 + 0.75).to(dtype)
+    norm_weight_kv = (torch.rand((KV_LORA,), generator=rng) * 0.5 + 0.75).to(dtype)
     angles = torch.rand((t, 1, 1, ROPE_DIM // 2), generator=rng) * 0.5
     rope_cos = torch.cos(angles).repeat_interleave(2, dim=-1)
     rope_sin = torch.sin(angles).repeat_interleave(2, dim=-1)
-    slots = torch.stack(
-        (torch.arange(t) // CACHE_ROWS, torch.arange(t) % CACHE_ROWS), dim=1,
+    if t > int(cache_pages) * int(cache_rows):
+        raise ValueError("t exceeds the kv_cache slot count")
+    cache_index = torch.stack(
+        (torch.arange(t) // cache_rows, torch.arange(t) % cache_rows), dim=1,
     ).to(torch.int32)
 
     def nd(tensor):
@@ -246,29 +239,36 @@ def sample(torch, torch_npu, *, t=1, rms_norm_eps=1.0e-6,
         return torch_npu.npu_format_cast(tensor.npu(), 2) if tensor.dim() == 4 else tensor.npu()
 
     x_device = nd(x)
-    cache = torch.zeros(
-        (CACHE_PAGES, CACHE_ROWS, KV_LORA), dtype=dtype, device=x_device.device)
-    cache[SENTINEL_PAGE, SENTINEL_ROW].copy_(sentinel_row(torch).to(cache.device))
+    # TorchNPU labels fresh 4-D tensors NCHW; the public contract is ND.
+    cache = torch_npu.npu_format_cast(
+        torch.zeros((cache_pages, cache_rows, 1, KV_LORA), dtype=dtype,
+                    device=x_device.device), 2)
+    cache[cache_pages - 1, cache_rows - 1, 0].copy_(
+        sentinel_row(torch).to(cache.device))
+
+    def projection_weight(tensor):
+        device = tensor.npu()
+        return torch_npu.npu_format_cast(device, 29) if weight_layout == "nz" else device
+
     args = (
-        x_device, nd(w_qa), nd(gamma_qa),
-        torch_npu.npu_format_cast(w_qb.npu(), 29), nd(w_qb_scale),
-        nd(w_kv), nd(gamma_kv), nd(rope_cos), nd(rope_sin), nd(slots), cache,
+        x_device,
+        projection_weight(w_qa),
+        torch_npu.npu_format_cast(w_qb.npu(), 29),
+        projection_weight(w_kv),
+        nd(norm_weight_qa), nd(norm_weight_kv),
+        nd(rope_sin), nd(rope_cos), nd(cache_index), cache,
     )
-    q_output, qr, kv_updates = golden(
-        torch, x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
-        rope_cos, rope_sin, rms_norm_eps=rms_norm_eps,
+    q_output, qr, _ = golden(
+        torch, x, w_qa, norm_weight_qa, w_qb, w_qb_dscale, w_kv,
+        norm_weight_kv, rope_cos, rope_sin, rms_norm_eps=rms_norm_eps,
         q_head_num=q_head_num,
     )
-    # The oracle rows are already BF16-rounded values; the diagnostic output
-    # is exactly these rows as BF16.
-    expected = (
-        (q_output, qr) if update_kv_cache else (q_output, qr, kv_updates))
-    options = {"update_kv_cache": bool(update_kv_cache)}
+    options = {"w_qb_dscale": nd(w_qb_dscale)}
     if float(rms_norm_eps) != 1.0e-6:
         options["rms_norm_eps"] = float(rms_norm_eps)
     if int(q_head_num) != DEFAULT_HEAD_NUM:
         options["q_head_num"] = int(q_head_num)
-    return args, options, expected
+    return args, options, (q_output, qr)
 
 
 CASE_PARAMETERS = (
@@ -287,59 +287,42 @@ CASE_PARAMETERS = (
     dict(t=1, q_head_num=63),
     dict(t=1, q_head_num=64),
     dict(t=96, q_head_num=1),
-    # update_kv_cache=False across the same head-count/T boundaries: the kv
-    # output must equal the fused cache rows and the cache must stay untouched.
-    dict(t=1, update_kv_cache=False),
-    dict(t=96, update_kv_cache=False),
-    dict(t=96, q_head_num=1, update_kv_cache=False),
-    dict(t=96, q_head_num=16, update_kv_cache=False),
-    dict(t=96, q_head_num=31, update_kv_cache=False),
-    dict(t=96, q_head_num=32, update_kv_cache=False),
-    dict(t=96, q_head_num=63, update_kv_cache=False),
-    dict(t=96, q_head_num=64, update_kv_cache=False),
-    dict(t=1, q_head_num=1, update_kv_cache=False),
-    dict(t=1, q_head_num=16, update_kv_cache=False),
-    dict(t=1, q_head_num=31, update_kv_cache=False),
-    dict(t=1, q_head_num=32, update_kv_cache=False),
-    dict(t=1, q_head_num=63, update_kv_cache=False),
-    dict(t=1, q_head_num=64, update_kv_cache=False),
     # Fused mode with the remaining head counts at T=96 (the default H=64 is
     # the plain t=96 case above).
     dict(t=96, q_head_num=16),
     dict(t=96, q_head_num=31),
     dict(t=96, q_head_num=32),
     dict(t=96, q_head_num=63),
+    # Optional pre-packed FRACTAL_NZ projection weights: same math and the
+    # same golden, only the B-tile copy differs.
+    dict(t=1, weight_layout="nz"),
+    dict(t=96, weight_layout="nz"),
+    dict(t=193, weight_layout="nz"),
+    # kv_cache geometry is caller-chosen: [P, rows, 512] with only the row
+    # width fixed.
+    # The last slot of the last page is the untouched sentinel, so t must be
+    # smaller than P * cache_rows here.
+    dict(t=1, cache_pages=1, cache_rows=2),
+    dict(t=1, cache_pages=2, cache_rows=1),
+    dict(t=96, cache_pages=64, cache_rows=32),
+    dict(t=96, cache_pages=7, cache_rows=14),
 )
 # BF16 policy v2: matched ratio >= 0.999, atol/rtol = 0.0156, max_abs <= 1.0.
 # torch.testing.assert_close consumes the (atol, rtol) pair per output; the
-# tuple follows OUTPUT_NAMES (q_output, qr, kv). Fused cases use the first two.
-TOLERANCES = ((0.0156, 0.0156), (0.0156, 0.0156), (0.0156, 0.0156))
+# tuple follows OUTPUT_NAMES (q_output, qr).
+TOLERANCES = ((0.0156, 0.0156), (0.0156, 0.0156))
 
 
 def verify_effect(torch, call, args, options, outputs):
-    """Check the cache/KV effect the fresh outputs cannot express."""
-    (cache,) = (args[-1],)
-    slots = args[-2].detach().to(cache.device).long()
-    sentinel = cache[SENTINEL_PAGE, SENTINEL_ROW].detach().to("cpu", torch.float32)
+    """Check the cache effect the fresh outputs cannot express."""
+    cache = args[-1]
+    cache_index = args[-2].detach().to(cache.device).long()
+    sentinel = cache[int(cache.shape[0]) - 1, int(cache.shape[1]) - 1, 0].detach().to(
+        "cpu", torch.float32)
     if not torch.equal(sentinel, sentinel_row(torch)):
         raise AssertionError("kv_cache sentinel row was modified")
     updates = golden_kv_updates(
-        torch, args[0], args[5], args[6], args[7], args[8],
+        torch, args[0], args[3], args[5], args[7], args[6],
         rms_norm_eps=float(options.get("rms_norm_eps", 1.0e-6)))
-    if options.get("update_kv_cache", True):
-        actual = cache[slots[:, 0], slots[:, 1]].detach().to("cpu", torch.float32)
-        torch.testing.assert_close(actual, updates, atol=0.0156, rtol=0.0156)
-        return
-    # Diagnostic mode: kv must be exactly the rows the fused path would have
-    # scattered, and kv_cache must still hold its pristine sample values (the
-    # sample allocates zeros and only the sentinel row is prefilled, so every
-    # addressed row is zero unless the kernel wrote it).
-    kv = outputs[2]
-    if tuple(kv.shape) != (int(args[0].shape[0]), KV_LORA):
-        raise AssertionError("kv output has shape %s" % (tuple(kv.shape),))
-    torch.testing.assert_close(
-        kv.detach().to("cpu", torch.float32), updates,
-        atol=0.0156, rtol=0.0156)
-    actual = cache[slots[:, 0], slots[:, 1]].detach().to("cpu", torch.float32)
-    if bool((actual != 0).any()):
-        raise AssertionError("kv_cache was modified with update_kv_cache=False")
+    actual = cache[cache_index[:, 0], cache_index[:, 1], 0].detach().to("cpu", torch.float32)
+    torch.testing.assert_close(actual, updates, atol=0.0156, rtol=0.0156)

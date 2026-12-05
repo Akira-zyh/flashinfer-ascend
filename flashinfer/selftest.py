@@ -125,6 +125,24 @@ _NUMERICAL_CASES = {
 }
 
 
+def _check_cann_activation(torch):
+    from .activation import silu_and_mul
+
+    cpu = torch.tensor([[[-1.5, 0.5, 1.0, 0.25, -2.0, 1.5]]], dtype=torch.float16)
+    left, right = cpu.float().chunk(2, dim=-1)
+    expected = (torch.nn.functional.silu(left) * right).half()
+    previous = os.environ.get("FLASHINFER_NPU_BACKEND")
+    os.environ["FLASHINFER_NPU_BACKEND"] = "cann"
+    try:
+        actual = silu_and_mul(cpu.npu(), enable_pdl=True)
+        torch.testing.assert_close(actual.cpu(), expected, atol=0.002, rtol=0.002)
+    finally:
+        if previous is None:
+            os.environ.pop("FLASHINFER_NPU_BACKEND", None)
+        else:
+            os.environ["FLASHINFER_NPU_BACKEND"] = previous
+
+
 def _check_kernel(descriptor) -> SelftestResult:
     kernel_id = descriptor.kernel_id
     try:
@@ -167,6 +185,8 @@ def _check_kernel(descriptor) -> SelftestResult:
             raise RuntimeError("selftest requires a fresh production AOT runner")
         runner.index = index
         runner.policy = JitCompilationPolicy.DISABLED
+        if soc == "Ascend950":
+            _check_cann_activation(torch)
         torch.manual_seed(20261026)
         comparison = case(torch, kernel_id)
         provenance = runner.provenance
@@ -180,8 +200,9 @@ def _check_kernel(descriptor) -> SelftestResult:
         return SelftestResult(
             kernel_id,
             "PASS",
-            "bundled AOT hit; compilation=disabled; CPU reference matched (%s); spec=%s"
-            % (comparison, spec.fingerprint),
+            "%sbundled AOT hit; compilation=disabled; CPU reference matched (%s); spec=%s"
+            % ("CANN activation passed first; " if soc == "Ascend950" else "",
+               comparison, spec.fingerprint),
         )
     except _SelftestSkip as error:
         return SelftestResult(kernel_id, "SKIP", str(error))

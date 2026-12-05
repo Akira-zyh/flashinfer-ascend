@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 
 from flashinfer.runtime import (
     Backend,
@@ -36,6 +37,7 @@ from flashinfer.jit import (
     resolve_build_recipe,
 )
 from flashinfer.jit.build import _build_record
+from flashinfer.jit.ascendc import ascendc_build_jobs, available_build_cpus
 from flashinfer.jit.cache import verify_build_directory
 from flashinfer.jit.op_package import package_target, verify_op_package
 
@@ -134,13 +136,15 @@ def _dependency_overrides(dependency_roots=None, catlass_root=None):
 
 def _build_package(unit, store):
     _, spec, backend = unit
+    started = time.monotonic()
     hit = store.lookup(spec) is not None
     record = _build_record(spec, backend=backend, store=store)
-    return record, hit
+    return record, hit, time.monotonic() - started
 
 
 def _publish(recipe, spec, build, store, output_dir):
-    record, hit = build
+    record, hit, build_seconds = build
+    started = time.monotonic()
     output = export_op_package(store.directory(record), output_dir)
     size = sum(p.stat().st_size for p in output.rglob("*") if p.is_file())
     print(
@@ -155,6 +159,8 @@ def _publish(recipe, spec, build, store, output_dir):
                 spec=spec.fingerprint,
                 package=str(output),
                 bytes=size,
+                build_seconds=round(build_seconds, 3),
+                export_seconds=round(time.monotonic() - started, 3),
             ),
             sort_keys=True,
         ),
@@ -165,9 +171,7 @@ def _publish(recipe, spec, build, store, output_dir):
 
 def _build_packages(units, store, output_dir, jobs):
     if jobs is None:
-        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-        # Each package already runs CMake with two build jobs.
-        jobs = min(8, max(1, cpus // 2))
+        jobs = min(8, max(1, available_build_cpus() // ascendc_build_jobs()))
     if type(jobs) is not int or jobs < 1:
         raise SchemaError("AOT jobs must be a positive integer")
 
@@ -436,7 +440,7 @@ def main():
     parser.add_argument("--soc", action="append", dest="targets", default=[])
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--cache-dir", type=Path)
-    parser.add_argument("--jobs", type=int, help="maximum concurrent package builds (default: up to 8, two CPUs per package)")
+    parser.add_argument("--jobs", type=int, help="maximum concurrent package builds (default: up to 8, bounded by CMake jobs and CPU affinity)")
     parser.add_argument("--source-root", type=Path)
     parser.add_argument("--cann-root", type=Path)
     parser.add_argument("--catlass-root", type=Path)

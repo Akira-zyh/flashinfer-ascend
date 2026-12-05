@@ -2,7 +2,6 @@
 
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -61,13 +60,14 @@ def pytest_runtestloop(session):
         return
     from flashinfer.ascendc import load_contract
     from flashinfer.jit.discovery import AotMissingError, AotPackageIndex
+    from flashinfer.jit._wheel_vendors import vendor_temporary_directory
     from flashinfer.operators.implementation import implementations
     from flashinfer.operators.testing import vendor_directory, vendor_search_path
     from flashinfer.runtime import current_hardware
 
     # CANN snapshots vendor search paths on its first operator, including CANN
     # operators from earlier tests in the same process. Prepare before test one.
-    temporary = TemporaryDirectory(prefix="flashinfer-operator-tests-")
+    temporary = vendor_temporary_directory("flashinfer-operator-tests-")
     session.config.add_cleanup(temporary.cleanup)
     root = Path(temporary.name)
     release = _prepare_local_aot(root)

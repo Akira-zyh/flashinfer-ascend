@@ -9,7 +9,7 @@ import pytest
 
 from csrc.cmake.operator.aclnn_adapter import fingerprint, torch_call
 from flashinfer.aclnn import _native
-from flashinfer.aclnn.build import build_package_call
+from flashinfer.aclnn.build import build_adapter, build_package_call
 from flashinfer.jit.aclnn_contract import AttributeParameter
 from flashinfer.jit.recipe import TensorParameter
 
@@ -44,7 +44,13 @@ def bind(tmp_path_factory, device_runtime):
             return run(tensors, [a.validate(v) for a, v in zip(attrs, values)])
         return submit
 
-    return compile_call, api
+    adapter = os.environ.get("FLASHINFER_OPERATOR_TEST_ADAPTER") or os.environ.get("FLASHINFER_ACLNN_ADAPTER_PATH")
+    if adapter is None:
+        adapter = root / "adapter"
+        build_adapter(adapter)
+    with pytest.MonkeyPatch.context() as environment:
+        environment.setenv("FLASHINFER_ACLNN_ADAPTER_PATH", str(adapter))
+        yield compile_call, api
 
 
 def tensor_list(name, role):

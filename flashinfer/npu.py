@@ -15,7 +15,14 @@ from .runtime.schema import GraphCapability, GraphReplaySpec
 
 
 __all__ = ["GraphCapability", "GraphReplaySpec", "ReplayParameterUpdates",
-           "graph_requirements", "maximum_workspace_size"]
+           "graph_requirements", "maximum_workspace_size", "prepare_wheel_aot"]
+
+
+def prepare_wheel_aot():
+    """Prepare bundled vendors before an application executes its own CANN ops."""
+    from .jit._wheel_vendors import prepare_wheel_vendors
+
+    prepare_wheel_vendors()
 
 
 def graph_requirements(kernel_id, *, registry=None):

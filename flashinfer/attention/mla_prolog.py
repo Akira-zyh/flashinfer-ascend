@@ -1,26 +1,25 @@
 """Public facade for the A3 DS4.1 MLA prolog fusion.
 
 The fused chain returns ``q_output[T,q_head_num,512]`` and the required
-``qr[T,1280] = q_norm(wq_a(x))``. ``update_kv_cache`` selects the KV write
-target:
-
-* ``True`` (default): the kernel updates the addressed rows of ``kv_cache`` in
-  place and the entry returns ``(q_output, qr)``. ``kv_cache`` is declared as
-  a mutated argument on the Torch custom-op bridge; unaddressed rows are
-  sentinels and must not change. The declared ``kv`` output is allocated but
-  never written, so the fused path gains no GM store.
-* ``False``: ``kv_cache`` and ``slot_indices`` are ignored (never read or
-  written by the kernel; they remain required native inputs because the CANN
-  output/input list is static). The same BF16 RMSNorm+partial-RoPE row is
-  written to the fresh ``kv [T,512]`` output and the entry returns
-  ``(q_output, qr, kv)``. ``q_output``/``qr`` and the fused Q RoPE are
-  identical in both modes and ``kv`` is never split by ``q_head_num``.
+``qr[T,1280] = q_norm(wq_a(x))``. The kernel always updates the addressed rows
+of ``kv_cache`` in place: each token's BF16 RMSNorm+partial-RoPE row is
+scattered to the ``(page, row)`` address in ``cache_index[T,2]``. Rows not
+addressed by ``cache_index`` are untouched sentinels. There is no fresh KV
+output and no diagnostic mode.
 
 ``q_head_num`` is the local Q head count in ``[1,64]`` (default ``64``); TP
 sharding is the caller's responsibility and the operator never communicates
 across cards. ``qr`` is not sharded. ``rms_norm_eps`` parameterizes both
-RMSNorm branches (default ``1e-6``; DS4.1 callers may pass ``1e-20``). This
-eager entry is not graph capturable.
+RMSNorm branches (default ``1e-6``; DS4.1 callers may pass ``1e-20``).
+
+``w_qb_dscale`` is the required per-output-channel dequantization scale for the
+INT8 ``w_qb``. The Python signature keeps ``None`` as its default for source
+compatibility, but ``None`` is rejected at the Torch implementation boundary;
+there is no identity-scale fallback.
+
+``q_out`` accepts either the ``q_output`` Tensor or the pair
+``(q_output, qr)``; ``qr_out`` supplies ``qr`` separately. Supplying both forms
+at once is rejected. This eager entry is not graph capturable.
 """
 
 from __future__ import annotations
@@ -29,62 +28,55 @@ from typing import Optional, Union
 
 from ..runtime import Backend
 
-FUSED_OUTPUT_COUNT = 2
 
-
-def _public_result(outputs, update_kv_cache):
-    """Slice the static triple to the fused pair; diagnostics keep all three."""
-    if type(update_kv_cache) is not bool:
-        raise ValueError("update_kv_cache must be a bool")
-    if len(outputs) != 3:
-        raise ValueError("the native ABI must produce (q_output, qr, kv)")
-    return tuple(outputs) if not update_kv_cache else tuple(
-        outputs[:FUSED_OUTPUT_COUNT])
+def _output_pair(q_out, qr_out):
+    """Normalize the optional output buffers to ``(q_output, qr)``."""
+    if isinstance(q_out, (tuple, list)):
+        if len(q_out) != 2 or qr_out is not None:
+            raise ValueError(
+                "q_out must be a Tensor or the pair (q_output, qr) alone")
+        q_out, qr_out = q_out
+    return q_out, qr_out
 
 
 def mla_prolog(
     x,
     w_qa,
-    gamma_qa,
     w_qb,
-    w_qb_scale,
     w_kv,
-    gamma_kv,
-    rope_cos,
+    norm_weight_qa,
+    norm_weight_kv,
     rope_sin,
-    slot_indices,
+    rope_cos,
+    cache_index,
     kv_cache,
-    out=None,
+    q_out=None,
     qr_out=None,
-    kv_out=None,
     *,
     rms_norm_eps: float = 1e-6,
     q_head_num: int = 64,
-    update_kv_cache: bool = True,
+    w_qb_dscale=None,
     backend: Union[str, Backend, None] = None,
     kernel_id: Optional[str] = None,
 ):
     """Run the DS4.1 MLA prolog chain on Ascend910C.
 
-    ``x`` is BF16 ``[T,5120]`` with T in [1,4096]; ``q_head_num`` is the local
-    Q head count in [1,64] (default 64, for TP sharding); ``w_qb`` is INT8
-    FRACTAL_NZ ``[q_head_num*16,80,16,32]`` and ``w_qb_scale`` is
-    ``[q_head_num*512]``; ``kv_cache`` is BF16 ``[22594,128,512]``.
+    ``x`` is BF16 ``[T,5120]`` with T in [1,65536]; ``q_head_num`` is the local
+    Q head count in [1,64] (default 64, for TP sharding); ``w_qa`` is BF16
+    ``[1280,5120]`` and ``w_kv`` is BF16 ``[512,5120]``, both ND by default or
+    FRACTAL_NZ storage, ``w_qb`` is INT8 FRACTAL_NZ ``[q_head_num*16,80,16,32]``
+    and ``w_qb_dscale`` is ``[q_head_num*512]``; ``kv_cache`` is BF16
+    ``[P,B,1,512]`` with caller-chosen ``P``/``B``.
 
-    ``update_kv_cache=True`` (default) updates the cache rows named by
-    ``slot_indices[T,2]`` in place and returns
-    ``(q_output[T,q_head_num,512], qr[T,1280])``, both BF16. With
-    ``update_kv_cache=False`` the cache and ``slot_indices`` are ignored and
-    the entry returns ``(q_output, qr, kv)`` where ``kv[T,512]`` is the BF16
-    row the fused path would have written into the cache (RMSNorm then
-    interleaved partial RoPE on the last 64 channels). ``qr`` is not sharded
-    by ``q_head_num``; ``kv`` is never sharded either.
+    The kernel always updates the cache rows named by ``cache_index[T,2]`` in
+    place and returns ``(q_output[T,q_head_num,512], qr[T,1280])``, both BF16.
+    ``qr`` is not sharded by ``q_head_num``. ``norm_weight_qa``/``norm_weight_kv``
+    are the BF16 RMSNorm affine weights of the Q-LoRA and KV branches.
 
-    ``rms_norm_eps`` must be finite and strictly positive. Passing ``out``
-    and/or ``qr_out``/``kv_out`` writes the supplied tensors (other outputs are
-    allocated) and returns the pair/triple. ``out`` may be a 2-tuple
-    ``(q_output, qr)`` in fused mode or a 3-tuple ``(q_output, qr, kv)``;
-    supplying the 3-tuple in fused mode is allowed but ``kv`` stays unwritten.
+    ``rms_norm_eps`` must be finite and strictly positive. ``w_qb_dscale`` is
+    required; passing ``None`` raises ``ValueError``. Passing ``q_out`` (a
+    Tensor, or the pair ``(q_output, qr)``) and/or ``qr_out`` writes the
+    supplied tensors (other outputs are allocated) and returns the pair.
     The dispatcher rejects unsupported dtypes, shapes, physical layouts, SoC
     and missing AOT artifacts.
     """
@@ -100,52 +92,33 @@ def mla_prolog(
     # coerces the int attribute.
     if type(q_head_num) is not int or not 1 <= q_head_num <= 64:
         raise ValueError("q_head_num must be an integer in [1, 64]")
-    # Reject truthy non-bools (1, "false", ...) before attribute coercion.
-    if type(update_kv_cache) is not bool:
-        raise ValueError("update_kv_cache must be a bool")
+    q_out, qr_out = _output_pair(q_out, qr_out)
     ensure_registered()
     options = dict(
         backend=backend.value if isinstance(backend, Backend) else backend,
         kernel_id=kernel_id,
         rms_norm_eps=rms_norm_eps,
         q_head_num=q_head_num,
-        update_kv_cache=update_kv_cache,
     )
-    if out is None and qr_out is None and kv_out is None:
-        result = torch.ops.flashinfer.mla_prolog(
-            x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
-            rope_cos, rope_sin, slot_indices, kv_cache, **options,
+    if q_out is None and qr_out is None:
+        return torch.ops.flashinfer.mla_prolog(
+            x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,
+            rope_sin, rope_cos, cache_index, kv_cache, w_qb_dscale,
+            **options,
         )
-        # The Torch declaration has three static returns (the ACLNN output
-        # list is static). Fused mode only exposes the legacy pair.
-        return _public_result(result, update_kv_cache)
-    if isinstance(out, (tuple, list)):
-        if len(out) == 2 and qr_out is None and kv_out is None:
-            out, qr_out = out
-        elif len(out) == 3 and qr_out is None and kv_out is None:
-            out, qr_out, kv_out = out
-        else:
-            raise ValueError(
-                "out must be (q_output, qr) or (q_output, qr, kv) alone, "
-                "or pass qr_out/kv_out separately")
     t = int(x.shape[0])
-    if out is None:
-        out = torch.empty(
+    if q_out is None:
+        q_out = torch.empty(
             (t, q_head_num, 512), dtype=torch.bfloat16, device=x.device)
     if qr_out is None:
         qr_out = torch.empty(
             (t, 1280), dtype=torch.bfloat16, device=x.device)
-    if kv_out is None:
-        # Allocated in fused mode too because the native output list is
-        # static; the kernel leaves it unwritten.
-        kv_out = torch.empty(
-            (t, 512), dtype=torch.bfloat16, device=x.device)
     torch.ops.flashinfer.mla_prolog_out(
-        x, w_qa, gamma_qa, w_qb, w_qb_scale, w_kv, gamma_kv,
-        rope_cos, rope_sin, slot_indices, kv_cache, out, qr_out, kv_out,
-        **options,
+        x, w_qa, w_qb, w_kv, norm_weight_qa, norm_weight_kv,
+        rope_sin, rope_cos, cache_index, kv_cache, w_qb_dscale,
+        q_out, qr_out, **options,
     )
-    return _public_result((out, qr_out, kv_out), update_kv_cache)
+    return q_out, qr_out
 
 
 __all__ = ["mla_prolog"]

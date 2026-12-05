@@ -24,9 +24,16 @@ def build_release(kernel_id, root):
 
 def installed_release(release, directory):
     """Stage the real wheel layout privately with setuptools' production build command."""
+    from flashinfer.aclnn.build import build_adapter
+
     environment = dict(os.environ, FLASHINFER_AOT_PREBUILT=str(release))
     for key in ("FLASHINFER_AOT_ALL", "FLASHINFER_AOT_CONFIG", "FLASHINFER_AOT_SOCS"):
         environment.pop(key, None)
+    adapter = environment.get("FLASHINFER_OPERATOR_TEST_ADAPTER") or environment.get("FLASHINFER_ACLNN_ADAPTER_PATH")
+    if adapter is None:
+        adapter = directory.parent / "aclnn-adapter"
+        build_adapter(adapter)
+    environment["FLASHINFER_ACLNN_ADAPTER_PATH"] = str(adapter)
     subprocess.run([sys.executable, "-B", "setup.py", "--quiet", "egg_info", "--egg-base", str(directory),
                     "build_py", "--build-lib", str(directory)], cwd=ROOT, env=environment, check=True)
     (directory / "tests").symlink_to(ROOT / "tests", target_is_directory=True)

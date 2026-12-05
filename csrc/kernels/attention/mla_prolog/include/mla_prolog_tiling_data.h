@@ -23,7 +23,10 @@
 #include <cstdint>
 
 struct MlaPrologTilingData {
-    // Layout version 4 adds the update_kv_cache attribute. The device entry
+    // Layout version 7 makes the cache page stride a runtime value: kv_cache
+    // is [P, cacheRows, kKv] with P/cacheRows chosen by the caller. Version 6
+    // added the weightNz flag, version 5 removed the update_kv_cache scalar
+    // (the fused cache scatter is the only KV write path). The device entry
     // rejects any other version so a stale host/device pair cannot
     // misinterpret the payload.
     uint32_t version;
@@ -31,14 +34,13 @@ struct MlaPrologTilingData {
     uint32_t aicNum;
     uint32_t projectionSplits;
     uint32_t narrowM;
+    // 1 when w_qa/w_kv are BF16 FRACTAL_NZ, 0 for plain ND [N, K] weights.
+    uint32_t weightNz;
     // Local Q head count in [1,64] (TP shard size); Q-B output channels are
     // headNum * 512 and q_output is [t, headNum, 512].
     uint32_t headNum;
-    // 1 (default): scatter the computed KV row into kv_cache (fused behavior).
-    // 0: write it to the fresh [t,512] kv output and never read slot_indices
-    // or read/write kv_cache. A tiling scalar, not a device-side OpDef
-    // attribute, because the kernel ABI forwards only tensors + tiling.
-    uint32_t updateKvCache;
+    // Token slots per kv_cache page (kv_cache dim 1), used as the page stride.
+    uint32_t cacheRows;
     // FP32 RMSNorm epsilon parsed from the rms_norm_eps OpDef attribute;
     // applied to both the Q and KV branches. Always finite and > 0.
     float rmsNormEps;

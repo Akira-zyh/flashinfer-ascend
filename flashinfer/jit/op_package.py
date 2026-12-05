@@ -299,6 +299,7 @@ def load_op_packages(directories, *, target_soc):
     """
     import ctypes as C
     from .cache import verify_build_directory
+    from ._wheel_vendors import prepared_vendor_directory
 
     directories = tuple(dict.fromkeys(Path(path).resolve(strict=True) for path in directories))
     if not directories:
@@ -340,8 +341,9 @@ def load_op_packages(directories, *, target_soc):
             # appending paths after the first custom execution is too late.
             for name, (directory, record, data, recipe) in pending.items():
                 vendor = _file(directory, data["vendor_path"])
-                registration_path, registration_fd = vendor, None
-                if "." in str(vendor):
+                prepared = prepared_vendor_directory(directory, record.fingerprint)
+                registration_path, registration_fd = prepared or vendor, None
+                if prepared is None and "." in str(vendor):
                     # CANN 9.2 derives binary JSON paths from the first dot.
                     # Retain a dot-free /proc alias to the SAME verified bytes.
                     registration_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
@@ -354,7 +356,8 @@ def load_op_packages(directories, *, target_soc):
                 paths = [str(alias[1]) for alias in aliases.values()]
                 if previous:
                     paths.append(previous)
-                os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(paths)
+                os.environ["ASCEND_CUSTOM_OPP_PATH"] = os.pathsep.join(dict.fromkeys(
+                    path for entry in paths for path in entry.split(os.pathsep) if path))
             for name, (directory, record, data, recipe) in pending.items():
                 if data["schema_version"] == 2:
                     from flashinfer.aclnn.build import torch_abi

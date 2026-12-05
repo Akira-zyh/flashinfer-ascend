@@ -26,13 +26,11 @@
 
 namespace optiling {
 namespace {
-constexpr uint32_t kVersion = 4;
+constexpr uint32_t kVersion = 7;
 constexpr size_t kRmsNormEpsAttrIndex = 0;
 constexpr size_t kHeadNumAttrIndex = 1;
-constexpr size_t kUpdateKvCacheAttrIndex = 2;
 constexpr float kDefaultRmsNormEps = 1.0e-6F;
 constexpr int64_t kDefaultHeadNum = 64;
-constexpr bool kDefaultUpdateKvCache = true;
 constexpr uint32_t kHidden = 5120;
 constexpr uint32_t kQa = 1280;
 constexpr uint32_t kKv = 512;
@@ -42,8 +40,6 @@ constexpr uint32_t kMaxHeads = 64;
 constexpr uint32_t kQbEvery = 80;
 constexpr uint32_t kQbBlock = 16;
 constexpr uint32_t kQbInner = 32;
-constexpr uint32_t kCachePages = 22594;
-constexpr uint32_t kCacheRows = 128;
 constexpr uint32_t kMaxProjectionSplits = 3;
 constexpr uint32_t kProjectionSplitsSmall = 3;
 constexpr uint32_t kSplitProjectionMaxT = 128;
@@ -51,7 +47,9 @@ constexpr uint32_t kProjectionSplitsMid = 2;
 constexpr uint32_t kSplitProjectionMidMaxT = 128;
 constexpr uint32_t kNarrowProjectionMaxT = 192;
 constexpr uint32_t kWorkspaceStages = 2;
-constexpr uint32_t kMaxT = 4096;
+constexpr uint32_t kMaxT = 65536;
+// cache_index carries (page, row) as int32; the kernel reads them as int32 too.
+constexpr int64_t kMaxCacheExtent = 2147483647;
 
 inline uint32_t Align512(uint64_t value)
 {
@@ -81,16 +79,14 @@ ge::graphStatus MlaPrologTiling(gert::TilingContext *context)
     }
     const int64_t t = xShape->GetStorageShape().GetDim(0);
     if (t < 1 || t > kMaxT) {
-        OP_LOGE(context->GetNodeName(), "T must be in [1, 4096]");
+        OP_LOGE(context->GetNodeName(), "T must be in [1, 65536]");
         return ge::GRAPH_FAILED;
     }
 
-    // rms_norm_eps, q_head_num and update_kv_cache are OpDef attributes;
-    // optional callers get the framework-materialized defaults. Validate them
-    // before any launch.
+    // rms_norm_eps and q_head_num are OpDef attributes; optional callers get
+    // the framework-materialized defaults. Validate them before any launch.
     float rmsNormEps = kDefaultRmsNormEps;
     int64_t headNumAttr = kDefaultHeadNum;
-    bool updateKvCache = kDefaultUpdateKvCache;
     auto attrs = context->GetAttrs();
     if (attrs != nullptr) {
         const float *eps = attrs->GetAttrPointer<float>(kRmsNormEpsAttrIndex);
@@ -101,11 +97,6 @@ ge::graphStatus MlaPrologTiling(gert::TilingContext *context)
             attrs->GetAttrPointer<int64_t>(kHeadNumAttrIndex);
         if (heads != nullptr) {
             headNumAttr = *heads;
-        }
-        const bool *update =
-            attrs->GetAttrPointer<bool>(kUpdateKvCacheAttrIndex);
-        if (update != nullptr) {
-            updateKvCache = *update;
         }
     }
     if (!std::isfinite(rmsNormEps) || !(rmsNormEps > 0.0F)) {
@@ -120,9 +111,53 @@ ge::graphStatus MlaPrologTiling(gert::TilingContext *context)
     const uint32_t headNum = static_cast<uint32_t>(headNumAttr);
     const uint32_t qbOut = headNum * kHeadDim;
 
-    // w_qb is INT8 FRACTAL_NZ [headNum*16, 80, 16, 32]; w_qb_scale is BF16
-    // [headNum*512]. Mismatched local head counts must fail on the host.
-    const gert::StorageShape *wqbShape = context->GetInputShape(3);
+    // w_qa / w_kv are BF16, either plain ND [N, K] (default) or the same
+    // logical weight stored as FRACTAL_NZ [N/16, K/16, 16, 16] / [N, K] with
+    // NZ storage. Both weights must use the same physical layout: the device
+    // entry instantiates one projection path per call. w_qb is INT8
+    // FRACTAL_NZ [headNum*16, 80, 16, 32]; w_qb_dscale is BF16 [headNum*512].
+    const auto wqaFormat = static_cast<ge::Format>(
+        ge::GetPrimaryFormat(context->GetInputDesc(1)->GetStorageFormat()));
+    const auto wkvFormat = static_cast<ge::Format>(
+        ge::GetPrimaryFormat(context->GetInputDesc(3)->GetStorageFormat()));
+    const bool wqaNz = wqaFormat == ge::FORMAT_FRACTAL_NZ;
+    const bool wkvNz = wkvFormat == ge::FORMAT_FRACTAL_NZ;
+    if (wqaNz != wkvNz ||
+        (wqaFormat != ge::FORMAT_ND && !wqaNz) ||
+        (wkvFormat != ge::FORMAT_ND && !wkvNz)) {
+        OP_LOGE(context->GetNodeName(),
+                "w_qa and w_kv must both be ND or both FRACTAL_NZ");
+        return ge::GRAPH_FAILED;
+    }
+    const gert::StorageShape *wqaShape = context->GetInputShape(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, wqaShape);
+    const auto &wqaDims = wqaShape->GetStorageShape();
+    const bool wqaNdShape = wqaDims.GetDimNum() == 2 &&
+        wqaDims.GetDim(0) == static_cast<int64_t>(kQa) &&
+        wqaDims.GetDim(1) == static_cast<int64_t>(kHidden);
+    const bool wqaNzShape = wqaDims.GetDimNum() == 4 &&
+        wqaDims.GetDim(0) == static_cast<int64_t>(kQa / 16) &&
+        wqaDims.GetDim(1) == static_cast<int64_t>(kHidden / 16) &&
+        wqaDims.GetDim(2) == 16 && wqaDims.GetDim(3) == 16;
+    if (!(wqaNz ? (wqaNdShape || wqaNzShape) : wqaNdShape)) {
+        OP_LOGE(context->GetNodeName(), "w_qa must have shape [1280, 5120] or [80, 320, 16, 16]");
+        return ge::GRAPH_FAILED;
+    }
+    const gert::StorageShape *wkvShape = context->GetInputShape(3);
+    OP_CHECK_NULL_WITH_CONTEXT(context, wkvShape);
+    const auto &wkvDims = wkvShape->GetStorageShape();
+    const bool wkvNdShape = wkvDims.GetDimNum() == 2 &&
+        wkvDims.GetDim(0) == static_cast<int64_t>(kKv) &&
+        wkvDims.GetDim(1) == static_cast<int64_t>(kHidden);
+    const bool wkvNzShape = wkvDims.GetDimNum() == 4 &&
+        wkvDims.GetDim(0) == static_cast<int64_t>(kKv / 16) &&
+        wkvDims.GetDim(1) == static_cast<int64_t>(kHidden / 16) &&
+        wkvDims.GetDim(2) == 16 && wkvDims.GetDim(3) == 16;
+    if (!(wkvNz ? (wkvNdShape || wkvNzShape) : wkvNdShape)) {
+        OP_LOGE(context->GetNodeName(), "w_kv must have shape [512, 5120] or [32, 320, 16, 16]");
+        return ge::GRAPH_FAILED;
+    }
+    const gert::StorageShape *wqbShape = context->GetInputShape(2);
     OP_CHECK_NULL_WITH_CONTEXT(context, wqbShape);
     const auto &wqbDims = wqbShape->GetStorageShape();
     if (wqbDims.GetDimNum() != 4 ||
@@ -134,22 +169,31 @@ ge::graphStatus MlaPrologTiling(gert::TilingContext *context)
                 "w_qb must have shape [q_head_num*16, 80, 16, 32]");
         return ge::GRAPH_FAILED;
     }
-    const gert::StorageShape *wqbScaleShape = context->GetInputShape(4);
-    OP_CHECK_NULL_WITH_CONTEXT(context, wqbScaleShape);
-    const auto &wqbScaleDims = wqbScaleShape->GetStorageShape();
-    if (wqbScaleDims.GetDimNum() != 1 ||
-        wqbScaleDims.GetDim(0) != static_cast<int64_t>(qbOut)) {
+    const gert::StorageShape *wqbDscaleShape = context->GetInputShape(10);
+    OP_CHECK_NULL_WITH_CONTEXT(context, wqbDscaleShape);
+    const auto &wqbDscaleDims = wqbDscaleShape->GetStorageShape();
+    if (wqbDscaleDims.GetDimNum() != 1 ||
+        wqbDscaleDims.GetDim(0) != static_cast<int64_t>(qbOut)) {
         OP_LOGE(context->GetNodeName(),
-                "w_qb_scale must have shape [q_head_num*512]");
+                "w_qb_dscale must have shape [q_head_num*512]");
         return ge::GRAPH_FAILED;
     }
-    const gert::StorageShape *cacheShape = context->GetInputShape(10);
+    // kv_cache is [P, B, 1, 512]: the caller picks the page count P and the
+    // token slots per page B, the trailing 1 is the slot dim and the row width
+    // stays the KV latent size. cache_index (page, row) addresses the flattened
+    // slot; page/row bounds and uniqueness are the caller's contract, checked
+    // by the Python value hook.
+    const gert::StorageShape *cacheShape = context->GetInputShape(9);
     OP_CHECK_NULL_WITH_CONTEXT(context, cacheShape);
-    if (cacheShape->GetStorageShape().GetDimNum() != 3 ||
-        cacheShape->GetStorageShape().GetDim(0) != kCachePages ||
-        cacheShape->GetStorageShape().GetDim(1) != kCacheRows ||
-        cacheShape->GetStorageShape().GetDim(2) != kKv) {
-        OP_LOGE(context->GetNodeName(), "kv_cache must have shape [22594, 128, 512]");
+    const auto &cacheDims = cacheShape->GetStorageShape();
+    if (cacheDims.GetDimNum() != 4 ||
+        cacheDims.GetDim(0) < 1 || cacheDims.GetDim(1) < 1 ||
+        cacheDims.GetDim(0) > kMaxCacheExtent ||
+        cacheDims.GetDim(1) > kMaxCacheExtent ||
+        cacheDims.GetDim(2) != 1 ||
+        cacheDims.GetDim(3) != static_cast<int64_t>(kKv)) {
+        OP_LOGE(context->GetNodeName(),
+                "kv_cache must have shape [P, B, 1, 512] with P, B > 0");
         return ge::GRAPH_FAILED;
     }
     // InferShape already derived q_output from the same attribute; re-check it
@@ -162,19 +206,6 @@ ge::graphStatus MlaPrologTiling(gert::TilingContext *context)
             qDims.GetDim(2) != static_cast<int64_t>(kHeadDim)) {
             OP_LOGE(context->GetNodeName(),
                     "q_output must have shape [T, q_head_num, 512]");
-            return ge::GRAPH_FAILED;
-        }
-    }
-    // The kv output is always declared [T, 512]. With update_kv_cache=true the
-    // kernel leaves it untouched (no fused-path GM write); with false it is
-    // the only KV write target.
-    const gert::StorageShape *kvOutShape = context->GetOutputShape(2);
-    if (kvOutShape != nullptr) {
-        const auto &kvDims = kvOutShape->GetStorageShape();
-        if (kvDims.GetDimNum() != 2 || kvDims.GetDim(0) != t ||
-            kvDims.GetDim(1) != static_cast<int64_t>(kKv)) {
-            OP_LOGE(context->GetNodeName(),
-                    "kv must have shape [T, 512]");
             return ge::GRAPH_FAILED;
         }
     }
@@ -210,8 +241,9 @@ ge::graphStatus MlaPrologTiling(gert::TilingContext *context)
     data->aicNum = aicNum;
     data->projectionSplits = projectionSplits;
     data->narrowM = narrowM;
+    data->weightNz = wqaNz ? 1U : 0U;
     data->headNum = headNum;
-    data->updateKvCache = updateKvCache ? 1U : 0U;
+    data->cacheRows = static_cast<uint32_t>(cacheDims.GetDim(1));
     data->rmsNormEps = rmsNormEps;
     data->qaOffset = 0;
     data->qaBytes = Align512(static_cast<uint64_t>(kMaxProjectionSplits) * t * kQa * sizeof(float));

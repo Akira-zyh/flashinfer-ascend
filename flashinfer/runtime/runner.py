@@ -8,7 +8,7 @@ from . import signature as signatures
 from .dispatch import admit_operator_profile, dispatch, operator_runner_profiles, remember_operator_runner
 from .hardware import current_hardware
 from .registry import get_global_registry
-from .schema import DispatchError
+from .schema import Backend, DispatchError
 
 
 def selected_runner(kernel_id: str, registry=None, *, prepare=False):
@@ -19,6 +19,10 @@ def selected_runner(kernel_id: str, registry=None, *, prepare=False):
         raise DispatchError(
             "kernel %s 已选中，但可执行产物尚未接入" % kernel_id
         )
+    if descriptor.backend in (Backend.CANN, Backend.ASCENDC, Backend.TRITON, Backend.CATLASS_DSL):
+        from ..jit._wheel_vendors import prepare_wheel_vendors
+
+        prepare_wheel_vendors()
     jit = sys.modules.get("flashinfer.jit.runtime")
     if prepare and jit is not None:
         AotKernelRunner = jit.AotKernelRunner

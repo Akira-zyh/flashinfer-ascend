@@ -7,23 +7,11 @@ class CatlassDslAttnEpilogueRunner:
     def __init__(self, _descriptor):
         pass
 
-    def __call__(
-        self,
-        x,
-        woa,
-        wob,
-        descale_woa,
-        descale_wob,
-        rope_sin,
-        rope_cos,
-        out,
-    ):
-        import torch
-
-        # Imported here, not module scope: metadata-only discovery must not pull
-        # in torch or the CATLASS DSL compiler.
+    def __call__(self, x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos):
+        if config.jit_disabled():
+            raise RuntimeError("CATLASS DSL requires JIT (FLASHINFER_NPU_JIT_DISABLE=1)")
         try:
-            from . import kernels
+            from .attn_epilogue import run
         except ModuleNotFoundError as error:
             if error.name != "catlass":
                 raise
@@ -31,18 +19,9 @@ class CatlassDslAttnEpilogueRunner:
                 "CATLASS DSL requires ascend-catlass-dsl. Install the 'catlass-dsl' extra."
             ) from error
 
-        if config.jit_disabled():
-            raise RuntimeError("CATLASS DSL requires JIT (FLASHINFER_NPU_JIT_DISABLE=1)")
+        import torch
+
         if x.device.type != "npu":
             raise ValueError("Attention epilogue requires NPU inputs")
         with torch.npu.device(x.device):
-            kernels.run(
-                x,
-                woa,
-                wob,
-                descale_woa,
-                descale_wob,
-                rope_sin,
-                rope_cos,
-                out,
-            )
+            return run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos)

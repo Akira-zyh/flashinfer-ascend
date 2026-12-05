@@ -1862,8 +1862,8 @@ def _artifact(device, cores, tiles, tensors):
         return artifact
 
 
-def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos, out=None):
-    """Apply the two projections to contiguous ND inputs and write BF16 [T, 5120]."""
+def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos):
+    """Apply the two projections to contiguous ND inputs and return BF16 [T, 5120]."""
     t, heads, head_dim = x.shape
     groups = heads // HEADS_PER_GROUP
     k2 = groups * N1
@@ -1893,29 +1893,13 @@ def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos, out=None):
             or rope_cos.shape != (t, ROPE_DIM)):
         raise ValueError("Unexpected weight, MX scale, or RoPE dimensions")
     if not t:
-        if out is None:
-            return torch.empty((t, N2), dtype=torch.bfloat16, device=x.device)
-        if out.shape != (0, N2) or out.dtype != torch.bfloat16:
-            raise ValueError("out requires BF16 [T, 5120]")
-        return
+        return torch.empty((t, N2), dtype=torch.bfloat16, device=x.device)
     cores = _cores(x.device)
     p = _tiles(t, groups, cores)
     padded = p.m * p.m_tiles
     # Use full height Fixpipe stores for the two-row-tile schedule on 32 cores.
     out_rows = padded if p.row_pipeline_32 else t
-    if out is None:
-        result = torch.empty((out_rows, N2), dtype=torch.bfloat16, device=x.device)
-    else:
-        if (
-            out.shape != (t, N2)
-            or out.dtype != torch.bfloat16
-            or out.device != x.device
-            or not out.is_contiguous()
-        ):
-            raise ValueError("out requires a contiguous BF16 [T, 5120] tensor")
-        result = out if out_rows == t else torch.empty(
-            (out_rows, N2), dtype=torch.bfloat16, device=x.device
-        )
+    out = torch.empty((out_rows, N2), dtype=torch.bfloat16, device=x.device)
     aq, asc, yq, ysc, aq_tensor, asc_tensor, yq_tensor, ysc_tensor = _workspace(
         x.device, padded, width, k2
     )
@@ -1925,11 +1909,8 @@ def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos, out=None):
         _bind(descale_woa.view(k2, K1 // MX), dtype=E8),
         _bind(wob, tla.arch.ColumnMajor, (k2, N2), FP8),
         _bind(descale_wob.view(N2, k2 // MX), dtype=E8),
-        aq_tensor, asc_tensor, yq_tensor, ysc_tensor, _bind(result),
+        aq_tensor, asc_tensor, yq_tensor, ysc_tensor, _bind(out),
     )
     art = _artifact(x.device, cores, p, tensors)
     art(*tensors, block_num=cores)
-    if out is None:
-        return result[:t] if out_rows != t else result
-    if result is not out:
-        out.copy_(result[:t])
+    return out[:t] if out_rows != t else out

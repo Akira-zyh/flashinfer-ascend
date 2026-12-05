@@ -1,7 +1,7 @@
 # AttentionEpilogue
 
 分组 attention 输出融合反 RoPE、MXFP8 动态量化、两级矩阵乘的 Ascend950
-CATLASS DSL 算子。一次 launch 完成：
+CATLASS Python 算子。一次 launch 完成：
 
 ```text
 x[T, NG*8, 512]
@@ -17,21 +17,22 @@ x[T, NG*8, 512]
 
 | 产品 | 是否支持 |
 | --- | :---: |
-| Ascend950 系列 | √ |
 | Atlas A3 系列产品 | × |
 | Atlas A2 系列产品 | × |
+| Ascend950 系列 | √ |
 
-## 环境要求
+本算子依赖 CATLASS Python 2.3.0。在独立的算子运行环境中安装：
 
-- CATLASS Python DSL `2.3.0`（发行包 `ascend-catlass-dsl==2.3.0`）。
-- 输入和输出均为 ND、contiguous；JIT 编译与执行使用调用方当前 NPU stream。
+```bash
+python -m pip install "ascend-catlass-dsl==2.3.0"
+```
 
 ## 接口
 
 ```python
-import flashinfer
+from flashinfer.catlass_dsl.attention.attn_epilogue.attn_epilogue import run
 
-out = flashinfer.attn_epilogue(
+out = run(
     x,
     woa,
     wob,
@@ -42,7 +43,33 @@ out = flashinfer.attn_epilogue(
 )
 ```
 
-## 输入
+框架注册的算子 ID 为 `attention.attn_epilogue`，后端实现 ID 为
+`catlass_dsl/attention/attn_epilogue/Ascend950`。实现使用 JIT，注册为
+`NOT_CAPTURABLE`。
+
+## 形状与约束
+
+- `NG` 仅支持 1、2、8；展平 token 数 `T` 为正整数，可运行范围受设备显存约束。
+- 输入均为同设备上的连续 ND tensor。
+- `woa` 同时接受分组 `[NG,1024,4096]` 和展平 `[NG*1024,4096]` 两种布局。
+- 输入的 E8M0 scale 按每 32 个 K lane 一个值解释。
+
+## 功能说明
+
+```text
+a = inverse_tail_rope(x)
+aq, ascale = quantize_mxfp8(a, group_size=32)
+y = cast_bf16(mx_matmul(aq, ascale, woa, descale_woa))
+yq, yscale = quantize_mxfp8(y, group_size=32)
+out = cast_bf16(mx_matmul(yq, yscale, wob, descale_wob))
+```
+
+反 RoPE 按相邻偶奇元素对旋转每个 head 的最后 64 个通道。两级矩阵乘均沿
+完整归约维在 FP32 中累加。
+
+## 参数说明
+
+### 输入
 
 | 参数 | 形状 | 数据类型 | 说明 |
 | --- | --- | --- | --- |
@@ -54,17 +81,15 @@ out = flashinfer.attn_epilogue(
 | `rope_sin` | `[T, 64]` | FP32 | 反 RoPE sine，按 interleaved 布局 |
 | `rope_cos` | `[T, 64]` | FP32 | 反 RoPE cosine，按 interleaved 布局 |
 
-`NG` 仅支持 1、2、8。`T` 支持 1 到 65536。
-
-## 输出
+### 输出
 
 | 参数 | 形状 | 数据类型 | 说明 |
 | --- | --- | --- | --- |
 | `out` | `[T, 5120]` | BF16 | 第二级投影结果 |
 
-输出始终由框架新分配；传入 `out=` 时复用调用方提供的连续 BF16 ND tensor。
+直接调用 kernel 时每次返回新分配的输出，不与输入共享存储。
 
-## 调度
+## 执行与内存
 
 - T=1 和短 token 场景使用窄 M tile，减少 padding 与无效计算。
 - T=48 到 336 使用 32-Cube group-prefix 调度。
@@ -74,5 +99,5 @@ out = flashinfer.attn_epilogue(
   W1 B-scale tile 可跨 row slab 保留。
 - 编译 artifact、tiling 与私有 scratch 使用有界缓存；不缓存调用方
   tensor 或其 DLPack binding。
-- 行流水把 M padding 到固定 tile 时，公开接口会先写内部 padded 输出，再
-  只把有效的 `T` 行写回调用方 `out`；其余调度直接写入公开输出。
+- 行流水可能把 M padding 到固定 tile；返回结果只包含有效的 `T` 行。
+- 输出始终新分配，连续调用之间不会发生输出别名。

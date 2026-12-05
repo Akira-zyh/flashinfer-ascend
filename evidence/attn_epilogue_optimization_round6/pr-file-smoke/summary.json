@@ -1,5 +1,5 @@
 {
-  "kernel": "/home/codexroot/workspace/flashinfer-ascend/flashinfer/catlass_dsl/attention/attn_epilogue/attn_epilogue.py",
+  "kernel": "/home/codexroot/workspace/flashinfer-ascend/flashinfer/catlass_dsl/attention/attn_epilogue/kernels.py",
   "device": 4,
   "metric": "kernel-only per-call mean from kernel_details.csv",
   "profiler_samples": 2,

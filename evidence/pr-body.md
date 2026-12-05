@@ -7,6 +7,9 @@ CATLASS DSL 2.3.0 organization as the delivered operator.
 
 ### Kernel and lifecycle
 
+- Split the logical contract, independent CPU cases, kernels, runner, and
+  capability declaration into the same packages used by other CATLASS DSL
+  operators.
 - Organize the kernel as an `AttentionEpilogue` class while retaining
   `@tla.kernel` as a class method.
 - Cache tiling metadata and compiled artifacts with LRU/bounded caches keyed
@@ -45,17 +48,14 @@ kernel-only mean from `kernel_details.csv`.
 
 - The paired 21-point long-row scan reduced latency by 0.271% on average;
   16/21 points were faster.
-- CATLASS-DSL is faster than the matched DeepInfer five-kernel production
-  chain at all 33 compared points. The advantage ranges from 1.1% at T=928 to
-  64.7% at T=16; T=1024 is 7.2% faster.
 - Large staircase transitions were audited and traced to L0C-capacity and
   row-slab changes rather than launch overhead. Tested alternative tile and
   pipeline boundaries all regressed and were rejected.
 
 Detailed measurements are in
 [`evidence/attn_epilogue_optimization_round6`](evidence/attn_epilogue_optimization_round6/README.md),
-including the 64-point latency CSV, raw samples, paired long-row run,
-DeepInfer comparison, and staircase audit.
+including the 64-point latency CSV, raw samples, paired long-row run, and
+staircase audit.
 
 ## Verification
 
@@ -66,7 +66,15 @@ DeepInfer comparison, and staircase audit.
 - Runtime lifecycle probe: deterministic output, no output alias, and zero
   allocated/reserved growth after repeated calls.
 - Host dispatch mean: 0.352 ms; end-to-end mean: 0.392 ms.
-- `tests/operators/test_attn_epilogue.py` covers the fused and generic paths.
+- `cases.py` provides an independent CPU reference covering NG=1/2/8,
+  grouped and flattened WoA layouts, short and multi-tile token counts.
+- `pytest tests/operators/test_attn_epilogue.py --soc=A5`: 2 passed,
+  including public routing on a non-default stream.
+- The common declared-backend numerical test passed all five CPU-golden cases;
+  observed `max_abs` was at most 2.0 BF16 values.
+- Direct public-API smoke also passed T=1, T=96, T=257, and the padded-row
+  T=337 path, including `out=` identity and zero-write validation.
+- `flashinfer.operators generate` / `check`: PASS.
 - `python -m py_compile` and `git diff --check`: passed.
 
 ## Known limitation
@@ -74,6 +82,5 @@ DeepInfer comparison, and staircase audit.
 - The long-row kernel remains MTE2- and MAC-bound. Wider W2 panels reduce L1
   ring depth, while narrower N tiles lose full-Core occupancy.
 - Full-repository regression and the repository pytest suite were not rerun
-  for this performance-only update. The selected runtime does not include
-  `pytest`; direct kernel smoke, static checks, and the evidence above were
-  run instead.
+  for this structural update; the targeted public-API and numerical cases
+  above were run instead.

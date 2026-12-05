@@ -34,12 +34,6 @@ The final 21-point paired long-row scan had a mean 0.271% reduction over the
 previous kernel: 16/21 points were faster, median reduction was 0.173%, and
 the observed range was -0.355% to +0.889%.
 
-## DeepInfer comparison
-
-Catlass-DSL is faster than DeepInfer's five-kernel production chain at all 33
-matched points. The closest point is T=928 (1.1% faster), followed by T=992
-(1.9%); T=1024 is 7.2% faster.
-
 ## Staircase audit
 
 Large steps are caused by L0C-capacity and row-slab transitions, not launch
@@ -52,5 +46,4 @@ batches to T=784 all regressed and were rejected.
 - `latency-64.csv`: final 64-point latency scan
 - `summary-64.json`: final raw per-point samples
 - `long-paired-21.json`: paired long-row adoption run
-- `deepinfer-comparison-33.csv`: matched production-chain comparison
 - `staircase-boundaries.csv`: largest adjacent-step transitions

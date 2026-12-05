@@ -18,7 +18,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-catlass-dsl = ["ascend-catlass-dsl==2.2.1"]
+catlass-dsl = ["ascend-catlass-dsl==2.3.0"]
 
 [tool.setuptools]
 license-files = ["LICENSE", "LICENSES/*.txt", "THIRD_PARTY_NOTICES.md"]

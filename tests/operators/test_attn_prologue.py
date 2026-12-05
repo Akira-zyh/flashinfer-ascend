@@ -1,0 +1,170 @@
+"""Verify CATLASS Python attention prologue routing and device results."""
+
+from dataclasses import replace
+
+import pytest
+
+from flashinfer.runtime import (
+    Backend, CompileMode, DispatchError, GraphCapability, HardwareSignature,
+    dispatch, get_global_registry,
+)
+from tests.inventory.attn_prologue import KERNELS as ATTN_PROLOGUE_KERNELS
+
+
+def test_attn_prologue_catalog(monkeypatch):
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
+    kernel = ATTN_PROLOGUE_KERNELS[0]
+    descriptor = get_global_registry().get(kernel.kernel_id)
+    assert descriptor.backend == Backend.CATLASS_DSL
+    assert descriptor.compile_mode == CompileMode.JIT
+    assert descriptor.graph_capability == GraphCapability.NOT_CAPTURABLE
+    assert descriptor.source.locator == "catlass_dsl/attention/attn_prologue/attn_prologue.py"
+    assert dispatch(
+        kernel.smoke_signature, HardwareSignature("Ascend950", 28), kernel_id=kernel.kernel_id
+    ).kernel_id == kernel.kernel_id
+    signature = kernel.smoke_signature
+    large_shapes = tuple(
+        (1025, *shape[1:]) if position in (0, 1, 10, 11, 12) else shape
+        for position, shape in enumerate(signature.shapes)
+    )
+    assert dispatch(
+        replace(signature, shapes=large_shapes), HardwareSignature("Ascend950", 32), kernel_id=kernel.kernel_id,
+    ).kernel_id == kernel.kernel_id
+    for updated, message in (
+        (replace(signature, physical_layouts=("ND", "NZ") + ("ND",) * 12), "requires ND inputs"),
+        (replace(signature, shapes=((0, 5120), *signature.shapes[1:])), "requires T > 0"),
+        (replace(signature, shapes=(signature.shapes[0], (96, 160), *signature.shapes[2:])),
+         "fixed MXFP8 model shapes"),
+        (replace(signature, shapes=(*signature.shapes[:-1], (2, 128, 1, 544))), "fixed MXFP8 model shapes"),
+    ):
+        with pytest.raises(DispatchError, match=message):
+            dispatch(updated, HardwareSignature("Ascend950", 28), kernel_id=kernel.kernel_id)
+    with pytest.raises(DispatchError, match="Ascend950"):
+        dispatch(
+            kernel.smoke_signature, HardwareSignature("Ascend910B", 24),
+            kernel_id=kernel.kernel_id,
+        )
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "1")
+    with pytest.raises(RuntimeError, match="FLASHINFER_NPU_JIT_DISABLE"):
+        descriptor.runner(*((None,) * 14))
+
+
+def _make_attn_prologue_inputs(device, tokens):
+    import torch
+
+    h, r, n, d, dr = 5120, 1280, 64, 512, 64
+    x = torch.full((tokens, h), 0x38, dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
+    descale_x = torch.full((tokens, h // 64, 2), 127, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+    # E4M3FN 0x20 represents 1/8. E8M0 127 represents a scale of one.
+    weights = tuple(
+        torch.full(shape, 0x20, dtype=torch.uint8, device=device).view(torch.float8_e4m3fn)
+        for shape in ((r, h), (n * d, r), (d, h))
+    )
+    scales = tuple(
+        torch.full((rows, k // 64, 2), 127, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
+        for rows, k in ((r, h), (n * d, r), (d, h))
+    )
+    norm = tuple(torch.ones(size, dtype=torch.bfloat16, device=device) for size in (r, d))
+    sin = torch.ones((tokens, 1, 1, dr), dtype=torch.float32, device=device)
+    cos = torch.zeros_like(sin)
+    slots = torch.arange(0, 2 * tokens, 2, dtype=torch.int64, device=device)
+    cache = torch.empty((187587, 128, 1, d + d // 16), dtype=torch.uint8, device=device)
+    cache.view(-1, 544)[:2 * tokens].fill_(0xA4)
+    return (x, descale_x, *weights, *scales, *norm, sin, cos, slots, cache.view(torch.float8_e4m3fn))
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("tokens,cores,dt_kernel", (
+    (1, None, None),
+    (32, None, None),
+    (64, None, None),
+    (96, None, None),
+    (96, (26, 56), None),
+    (96, (28, 56), None),
+    (97, None, "_attn_prologue_dt_grouped"),
+    (128, None, "_attn_prologue_dt128"),
+    (129, None, "_attn_prologue_dt_grouped"),
+    (159, None, "_attn_prologue_dt_grouped"),
+    (160, None, "_attn_prologue_dt_grouped"),
+    (255, None, "_attn_prologue_dt_grouped"),
+    (256, None, "_attn_prologue_dt_grouped"),
+    (256, (28, 56), None),
+    (257, None, "_attn_prologue_dt_grouped"),
+    (351, None, "_attn_prologue_dt_grouped"),
+    (352, None, "_attn_prologue_dt_grouped"),
+    (384, None, "_attn_prologue_dt_grouped"),
+    (385, None, "_attn_prologue_dt_grouped"),
+    (511, None, "_attn_prologue_dt_grouped"),
+    (512, None, "_attn_prologue_dt_phased"),
+    (513, None, "_attn_prologue_dt_grouped"),
+    (768, None, "_attn_prologue_dt_phased"),
+    (1023, None, "_attn_prologue_dt_grouped"),
+    (1024, None, "_attn_prologue_dt_phased"),
+    (1025, None, None),
+))
+def test_attention_prologue_on_nondefault_stream(monkeypatch, npu_device, tokens, cores, dt_kernel):
+    import torch
+
+    from flashinfer.catlass_dsl.attention.attn_prologue import attn_prologue as operator
+
+    cube, vector = operator._core_counts(npu_device)
+    if cores is not None:
+        cube, vector = min(cube, cores[0]), min(vector, cores[1])
+        monkeypatch.setattr(operator, "_core_counts", lambda _device: (cube, vector))
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
+    descriptor = get_global_registry().get(ATTN_PROLOGUE_KERNELS[0].kernel_id)
+    stream = torch.npu.Stream(device=npu_device)
+    with torch.npu.stream(stream):
+        inputs = _make_attn_prologue_inputs(npu_device, tokens)
+        prepared = operator.prepare_attn_prologue(*inputs)
+        use_dt = (
+            dt_kernel is not None and (cube, vector) == (32, 64)
+            and torch.npu.get_device_properties(npu_device).name.startswith("Ascend950DT")
+        )
+        if use_dt:
+            assert prepared.kernel_names == (dt_kernel,)
+        else:
+            core = "_attn_prologue_small" if tokens <= 128 else "_attn_prologue_paired"
+            assert prepared.kernel_names == (core,)
+        assert prepared._launches[-1][2] == cube
+        output_q = prepared.outputs[0]
+        q_rows = (tokens + 15) // 16 * 16
+        assert output_q.untyped_storage().nbytes() == q_rows * 64 * 512 * output_q.element_size()
+        weights = operator._PACKED_WEIGHTS[npu_device.index]
+        prepared_out = prepared.run()
+        queued = prepared._queued_launches
+        assert prepared.run() is prepared_out
+        assert prepared._queued_launches is queued
+        first = descriptor.runner(*inputs)
+        first_q_plus_one = first[0][0, 0, 0] + 1
+        cache = inputs[-1].view(torch.uint8).view(-1, 544)[:2 * tokens]
+        first_cache = cache.clone()
+        cache.fill_(0xA4)
+        q, qr, qr_scale = operator.attn_prologue(*inputs)
+        assert operator._PACKED_WEIGHTS[npu_device.index] is weights
+        assert first[0].data_ptr() != q.data_ptr()
+    stream.synchronize()
+
+    # Unit gamma and positive uniform projections make QR exactly one.
+    # The QB dot is 1280 / 8. RoPE flips the even tail lanes.
+    expected_q = torch.full((tokens, 64, 512), 160, dtype=torch.bfloat16)
+    expected_q[..., -64::2] = -160
+    assert first_q_plus_one.item() == 161
+    for earlier, bound, repeated in zip(first, prepared_out, (q, qr, qr_scale), strict=True):
+        assert torch.equal(earlier, bound)
+        assert torch.equal(earlier, repeated)
+    torch.testing.assert_close(q.cpu(), expected_q, rtol=0, atol=0)
+    torch.testing.assert_close(qr.cpu(), torch.ones((tokens, 1280), dtype=torch.bfloat16), rtol=0, atol=0)
+    torch.testing.assert_close(
+        qr_scale.cpu(), torch.full((tokens, 20, 2), 119, dtype=torch.int8), rtol=0, atol=0,
+    )
+
+    kv = torch.full((512,), 256, dtype=torch.float32)
+    kv[-64::2] = -256
+    payload = kv.to(torch.float8_e4m3fn).view(torch.uint8)
+    scale = torch.full((16,), 2 ** -8, dtype=torch.bfloat16).view(torch.uint8)
+    expected_cache = torch.full((2 * tokens, 544), 0xA4, dtype=torch.uint8)
+    expected_cache[::2] = torch.cat((payload, scale))
+    assert torch.equal(first_cache, cache)
+    torch.testing.assert_close(cache.cpu(), expected_cache, rtol=0, atol=0)

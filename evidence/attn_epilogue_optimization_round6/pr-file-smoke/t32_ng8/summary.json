@@ -1,0 +1,28 @@
+{
+  "shape": {
+    "T": 32,
+    "NG": 8
+  },
+  "accuracy": {
+    "bit_exact": true,
+    "max_abs": 0.0,
+    "mean_abs": 0.0,
+    "matched_005pct": 1.0,
+    "ref_absmax": 438.0
+  },
+  "profiler_samples": 2,
+  "requested_active_samples": 2,
+  "kernel_names": [
+    "kernel"
+  ],
+  "per_call_us": 27.781,
+  "median_us": 27.781,
+  "std_us": 0.7962022356160534,
+  "min_us": 27.218,
+  "max_us": 28.344,
+  "durations_us": [
+    28.344,
+    27.218
+  ],
+  "csv": "/home/codexroot/workspace/flashinfer-ascend/evidence/attn_epilogue_optimization_round6/pr-file-smoke/t32_ng8/rack08os4_2482740_20261205110849232_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv"
+}

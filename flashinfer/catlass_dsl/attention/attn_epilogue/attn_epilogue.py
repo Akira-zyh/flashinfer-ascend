@@ -679,7 +679,8 @@ def _mx_gemm(out, a, sa, b, sb, buffers, flags, ready_flags, first,
              preload_limit: tla.Constexpr[int] = 2, wait_for_rows: tla.Constexpr[bool] = False,
              cached_scales=False, retained_panels: tla.Constexpr[int] = 0,
              fill_retained: tla.Constexpr[bool] = False,
-             packed_a: tla.Constexpr[bool] = False):
+             packed_a: tla.Constexpr[bool] = False,
+             seed_retained: tla.Constexpr[bool] = False):
     l1, a0, b0 = buffers
     l1_slots, padded_m, keep_a, a_bytes, b_bytes, sa_bytes, _ = _l1_specs(
         m, n, k, panel, resident_scales, resident_a, max_l1_slots
@@ -714,6 +715,14 @@ def _mx_gemm(out, a, sa, b, sb, buffers, flags, ready_flags, first,
                   for slot in tla.range_constexpr(retained_panels)]
     else:
         head_b = []
+    if tla.const_expr(seed_retained and retained_panels):
+        if first:
+            for retained_slot in tla.range_constexpr(retained_panels):
+                tla.copy(
+                    head_b[retained_slot],
+                    _col(b + retained_slot * panel, panel, n, k),
+                    cache_policy=tla.params.CachePolicy.DISABLE if bypass_weights else None,
+                )
     if tla.const_expr(resident_scales):
         whole_scale = _tile(sb1, k // MX, n, tla.arch.nNMxScale)
         sb_tiles = [whole_scale] * l1_slots
@@ -991,7 +1000,9 @@ def _project_intermediate(acc, ub_acc, a, sa, w, s, bufs, flags, ready,
                           n: tla.Constexpr[int], p: tla.Constexpr[Tiles],
                           l0_slots: tla.Constexpr[int], bf16_fixpipe: tla.Constexpr[bool],
                           input_bands: tla.Constexpr[tuple] = (), next_weights=(),
-                          cached_scales=False):
+                          cached_scales=False,
+                          retain_weights: tla.Constexpr[bool] = False,
+                          seed_retained: tla.Constexpr[bool] = False):
     result = _tile(acc, m, n, tla.arch.L0Clayout)
     warm_w1 = p.balance_first and 33 <= p.rows <= 128
     tall_tile = p.balanced_large and p.rows >= 305
@@ -999,16 +1010,25 @@ def _project_intermediate(acc, ub_acc, a, sa, w, s, bufs, flags, ready,
     stream_last_groups = tall_tile and input_bands == p.suffix_bands
     warm_medium = p.balance_first and 129 <= p.rows <= 176
     preload = (warm_w1 or warm_medium or warm_first_band or p.overlap_projections
-               or (p.local_x and m > 1) or (p.row_pipeline and not p.row_pipeline_32))
+               or (p.local_x and m > 1) or (p.row_pipeline and not p.row_pipeline_32)
+               or (p.rows > 672 and p.group_major_x))
     preload_limit = (p.l1_slots1 if warm_w1 or warm_first_band or p.overlap_projections
                      or (warm_medium and p.rows <= 144) else 2)
     input_pitch = K1 if p.local_x or p.group_major_x else p.groups * K1
+    if tla.const_expr(retain_weights):
+        used = _l1_bytes(m, n, K1, p.k1, p.resident_scales,
+                         p.resident_a_scales1, p.l1_slots1)
+        retained_panels = min(2, (L1_BYTES - used) // (n * p.k1))
+    else:
+        retained_panels = 0
     _mx_gemm(result, a, sa, w.ptr + n_col * K1, s.ptr + n_col * K1 // MX,
              bufs, flags, ready, first, m, n, K1, input_pitch,
              p.k1, p.l0k, l0_slots, p.resident_scales, not bf16_fixpipe,
              p.resident_a_scales1, p.l1_slots1, 0, input_bands,
              preload, stream_last_groups, next_weights,
-             local_input=p.local_x, preload_limit=preload_limit, cached_scales=cached_scales)
+             local_input=p.local_x, preload_limit=preload_limit,
+             cached_scales=cached_scales, retained_panels=retained_panels,
+             seed_retained=seed_retained)
     if reuse_ub:
         tla.cross_core_wait_flag(ub_free, tla.pipes.FIX)
     if tla.const_expr(m == 1):
@@ -1136,7 +1156,8 @@ class AttentionEpilogue:
                                               p.resident_a_scales1, p.l1_slots1)
             prefetch_slack = (narrow_slack, narrow_slack, wide_slack)
             prefetch_limit = 3
-        elif tla.const_expr(p.balanced_large or p.early_w2):
+        elif tla.const_expr(p.balanced_large or p.early_w2 or
+                            (p.group_prefix_32 and p.rows in (128, 256))):
             free_after_w1 = L1_BYTES - _l1_bytes(m, n1, K1, p.k1, p.resident_scales,
                                                  p.resident_a_scales1, p.l1_slots1)
             prefetch_slack = (free_after_w1,) * len(widths2)
@@ -1202,12 +1223,16 @@ class AttentionEpilogue:
         ub_free = tla.cross_flag("gemm1_ub_free")
         core = tla.arch.block_idx()
         cores = tla.arch.block_num()
-        l1 = tla.allocate(L1_BYTES if p.balanced_large or single_row or p.early_w2 else l1_bytes,
+        l1 = tla.allocate(L1_BYTES if (
+            p.balanced_large or single_row or p.early_w2
+            or (p.group_prefix_32 and p.rows in (128, 256))
+            or (p.rows > 672 and p.group_major_x)
+        ) else l1_bytes,
                           tla.UInt8, tla.AddressSpace.l1, 1024)
         with tla.vector():
             tla.arch.set_ctrl(tla.params.CTRLValue(saturation_strategy=tla.params.OverrideStrategy.USE_API))
             if tla.const_expr(p.local_x):
-                _, local_group, _, _ = _first_coords(core, tiles1, widths, p)
+                _, local_group, _, unused_kind = _first_coords(core, tiles1, widths, p)
                 if tla.const_expr(single_row):
                     _prepare_local_x(x, sin, cos, l1, scratch, local_group, ready_x[0], p.suffix_bands)
                 else:
@@ -1258,7 +1283,7 @@ class AttentionEpilogue:
                         if tla.const_expr(full_row_output):
                             active = (vec_local < 4 * (row_y_prefix // N1)) == (part % row_y_parts == 0)
                         if active:
-                            vr, _, vc, vec_kind = _first_coords(vec_task, tiles1, widths, p)
+                            vr, unused_group, vc, vec_kind = _first_coords(vec_task, tiles1, widths, p)
                             tla.cross_core_wait_flag(drained, tla.pipes.VECTOR)
                             tla.wait_flag(written)
                             if tla.const_expr(m == 1):
@@ -1298,6 +1323,7 @@ class AttentionEpilogue:
             acc_free = tla.flag("fixpipe_done", tla.pipes.FIX, tla.pipes.CUBE)
             first_complete = tla.flag("gemm1_complete", tla.pipes.CUBE, tla.pipes.FIX)
             tla.set_flag(acc_free)
+            retain_long_w1 = p.rows > 672 and p.group_major_x
             for a_wave in tla.range_constexpr(waves):
                 if core >= tasks_per_wave:
                     for idle_slab in tla.range_constexpr(p.x_slabs):
@@ -1358,7 +1384,12 @@ class AttentionEpilogue:
                                 _project_intermediate(acc, ub_acc, aquant, ascale, w1, s1, bufs, flags,
                                                       ready_x[a_wave], ub_free, first_complete,
                                                       slot == cube_first, first_task != core,
-                                                      c, m, widths[cube_variant], p, l0_slots1, bf16_fixpipe)
+                                                      c, m, widths[cube_variant], p, l0_slots1,
+                                                      bf16_fixpipe,
+                                                      cached_scales=(retain_long_w1
+                                                                     and first_task != core),
+                                                      retain_weights=retain_long_w1,
+                                                      seed_retained=retain_long_w1)
                             elif cube_kind == cube_variant:
                                 for side in tla.range_constexpr(2 if split_middle else 1):
                                     if not split_middle or (g < early_x_groups) == (side == 0):
@@ -1376,18 +1407,27 @@ class AttentionEpilogue:
                                         _project_intermediate(acc, ub_acc, aquant, ascale, w1, s1, bufs, flags,
                                                               ready_group, ub_free, first_complete,
                                                               first_for_group, first_task != core, c, m, widths[cube_variant], p,
-                                                              l0_slots1, bf16_fixpipe, bands, next_weights)
+                                                              l0_slots1, bf16_fixpipe, bands, next_weights,
+                                                              cached_scales=False,
+                                                              retain_weights=retain_long_w1)
                     tla.cross_core_set_flag(drained, tla.pipes.FIX)
                     tla.set_flag(acc_free)
             if not p.row_pipeline and core < tasks_per_wave:
                 tla.cross_core_wait_flag(ub_free, tla.pipes.FIX)
 
+            if tla.const_expr(p.group_prefix_32 and p.rows in (128, 256)):
+                next_col, next_kind = _output_coords(core, widths2, p)
+                _preload_second(
+                    l1,
+                    (w2.ptr, next_col, next_kind, widths2, k2, p.k2,
+                     prefetch_slack, p.l1_slots2, prefetch_limit, False, True),
+                )
             if core >= p.m_tiles * count2:
                 tla.cross_core_wait_flag(ready_y[0], tla.pipes.MTE2)
             for out_wave in tla.range_constexpr(p.m_tiles if p.row_pipeline else 1):
                 # Leave L2 capacity for X and Y when W2 streams the widest row tiles.
                 bypass_weights = (p.large_m_prefix or (p.row_pipeline and m >= 192)
-                                  or (p.group_prefix_32 and p.rows > 240))
+                                  or (p.group_prefix_32 and p.rows > 240 and p.rows != 256))
                 ready_out = ([ready_y[out_wave * row_y_parts + part]
                               for part in tla.range_constexpr(row_y_parts)]
                              if p.row_pipeline else ready_y)
@@ -1568,6 +1608,7 @@ def _tiles(t, groups, cores):
     group8_on_32 = groups == 8 and cores == 32
     bypass_raw_x = groups == 8 and (
         (cores in (28, 32) and 128 <= t <= 512) or (cores == 28 and 65 <= t <= 128)
+        or (cores == 32 and t > 672)
     )
     short_bands = (1, 3, 4) if 1 < t <= 16 else ((2, 6) if 16 < t <= 32 else ())
     if group8_on_32 and t == 1:
@@ -1578,7 +1619,8 @@ def _tiles(t, groups, cores):
         rope_rows, rope_heads = (1, 4) if m == 16 else (2, 3)
         return Tiles(t, m, 1, groups, 256, 160, 256, 256, 128, rope_rows, rope_heads,
                      x_slabs=len(short_bands), l1_slots1=4, l1_slots2=4, group_prefix_32=True,
-                     prefix_bands=short_bands, suffix_bands=short_bands)
+                     prefix_bands=short_bands, suffix_bands=short_bands,
+                     paired_quant=t == 32)
     if groups == 8 and cores == 28 and t == 1:
         bands = (2, 2, 4)
         return Tiles(t, 1, 1, groups, 352, 208, 256, 256, 64, 1, 2,
@@ -1647,7 +1689,10 @@ def _tiles(t, groups, cores):
     large_m_prefix = groups == 8 and cores == 28 and 240 < t <= 336
     early_w2 = large_m_prefix and t <= 256
     balanced_large = large_m_prefix and (256 < t <= 272 or 304 < t <= 320)
-    row_pipeline = groups == 8 and cores in (28, 32) and 336 < t <= 512
+    row_pipeline = groups == 8 and (
+        (cores == 28 and 336 < t <= 512)
+        or (cores == 32 and 336 < t <= 672)
+    )
     wide_rows = row_pipeline and cores == 28
     n1 = 160
     if overlap_projections:
@@ -1657,8 +1702,8 @@ def _tiles(t, groups, cores):
     elif wide_rows:
         n1 = 256
     elif groups == 8 and cores == 32:
-        # Both shapes divide the first projection evenly across a 32-Cube grid.
-        n1 = 256 if t <= 256 else 128
+        # Keep one first-projection tile per Cube per row slab for long rows.
+        n1 = 256 if t <= 256 or t > 672 else 128
     n2 = 256 if wide_rows else (192 if cores <= 28 else 160)
     if early_w2:
         n2 = 208
@@ -1667,7 +1712,8 @@ def _tiles(t, groups, cores):
     row_cap = min(336, (L0C_ELEMENTS // max(n1, n2) // 16) * 16)
     m_tiles = (t + row_cap - 1) // row_cap
     m = ((t + 16 * m_tiles - 1) // (16 * m_tiles)) * 16
-    panel1 = 256 if large_m_prefix or row_pipeline else (1024 if m <= 80 else 512)
+    long_32 = group8_on_32 and t > 512
+    panel1 = 256 if large_m_prefix or row_pipeline or long_32 else (1024 if m <= 80 else 512)
     panel2 = 1024 if m <= (64 if cores == 32 else 32) else 512
     while _l1_bytes(m, n1, K1, panel1, True) > L1_BYTES:
         panel1 //= 2
@@ -1680,9 +1726,16 @@ def _tiles(t, groups, cores):
         panel2 = 256
     if wide_rows:
         panel2 = 256
+    if long_32:
+        # Some three-row waves pad to M=240, where the 512-element W2 panel
+        # cannot fit three slots. Keep the whole-panel ring at 256.
+        panel2 = 256
     l1_slots2 = 3 if wide_rows else 2
+    if group8_on_32 and (t == 256 or t >= 512):
+        l1_slots2 = 3
     short_32 = group8_on_32 and t <= 240
-    if (overlap_projections or short_32) and _l1_bytes(m, n2, groups * N1, 256, True, True, 4) <= L1_BYTES:
+    if (overlap_projections or short_32) and _l1_bytes(
+            m, n2, groups * N1, 256, True, True, 4) <= L1_BYTES:
         panel2 = 256
         l1_slots2 = 4
     if overlap_projections and l1_slots2 < 3 and _l1_bytes(
@@ -1696,7 +1749,10 @@ def _tiles(t, groups, cores):
     resident_a_scales2 = groups == 8 and m > 32 and _l1_bytes(
         m, n2, groups * N1, panel2, True, True, l1_slots2
     ) <= L1_BYTES
-    l1_slots1 = 4 if row_pipeline else 2
+    l1_slots1 = 4 if row_pipeline or long_32 else 2
+    if long_32 and _l1_bytes(
+            m, n1, K1, panel1, True, resident_a_scales1, l1_slots1) > L1_BYTES:
+        l1_slots1 = 3
     if wide_rows and _l1_bytes(m, n1, K1, panel1, True, resident_a_scales1, l1_slots1) > L1_BYTES:
         l1_slots1 = 3
     if (groups == 8 and cores == 28 and m >= 256 and panel1 == 512
@@ -1712,6 +1768,10 @@ def _tiles(t, groups, cores):
             l1_slots2 = 3
     group_prefix_32 = group8_on_32 and 48 <= t <= 336
     rope_rows = 1 if t <= 16 else (2 if group_prefix_32 else 4)
+    if group8_on_32 and t > 672:
+        # Long rows have enough vector slack for wider activation batches.
+        # T=704..768 favors eight rows; T>=800 favors sixteen.
+        rope_rows = 16 if t >= 800 else 8
     if large_m_prefix:
         x_slabs = 3
     prefix_bands = (2, 3, 3) if large_m_prefix else ()
@@ -1726,8 +1786,13 @@ def _tiles(t, groups, cores):
                  row_pipeline_32=group8_on_32 and row_pipeline,
                  prefix_bands=prefix_bands, suffix_bands=suffix_bands,
                  balanced_large=balanced_large, bypass_raw_x=bypass_raw_x,
-                 paired_quant=overlap_projections or early_w2 or (wide_rows and m >= 192), early_w2=early_w2,
-                 group_major_x=balanced_large or early_w2 or (wide_rows and m >= 192))
+                 paired_quant=(overlap_projections or early_w2
+                               or (wide_rows and m >= 192)
+                               or (group_prefix_32 and t == 256)
+                               or (group_prefix_32 and t in (64, 128))
+                               or (group8_on_32 and t >= 512)), early_w2=early_w2,
+                 group_major_x=(balanced_large or early_w2
+                                or (wide_rows and m >= 192) or long_32))
 
 
 _ARTIFACT_CACHE_MAX = 32

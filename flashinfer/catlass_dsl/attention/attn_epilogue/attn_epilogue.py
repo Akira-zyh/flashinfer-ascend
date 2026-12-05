@@ -1862,8 +1862,27 @@ def _artifact(device, cores, tiles, tensors):
         return artifact
 
 
-def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos):
-    """Apply the two projections to contiguous ND inputs and return BF16 [T, 5120]."""
+class PreparedAttnEpilogue:
+    """One fixed input set compiled for eager execution or graph capture."""
+
+    def __init__(self, inputs, output, tensors, artifact, cores):
+        self.inputs = inputs
+        self.output = output
+        self._tensors = tensors
+        self._artifact = artifact
+        self._cores = cores
+
+    def run(self):
+        """Launch on the current NPU stream; capture records this launch."""
+        if self._artifact is not None:
+            self._artifact(*self._tensors, block_num=self._cores)
+        return self.output
+
+
+def prepare_attn_epilogue(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos):
+    """Compile and bind fixed inputs before graph capture."""
+    if torch_npu.npu.is_current_stream_capturing():
+        raise RuntimeError("prepare attention epilogue outside graph capture")
     t, heads, head_dim = x.shape
     groups = heads // HEADS_PER_GROUP
     k2 = groups * N1
@@ -1892,8 +1911,15 @@ def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos):
             or rope_sin.shape != (t, ROPE_DIM)
             or rope_cos.shape != (t, ROPE_DIM)):
         raise ValueError("Unexpected weight, MX scale, or RoPE dimensions")
+    inputs = (x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos)
     if not t:
-        return torch.empty((t, N2), dtype=torch.bfloat16, device=x.device)
+        return PreparedAttnEpilogue(
+            inputs,
+            torch.empty((t, N2), dtype=torch.bfloat16, device=x.device),
+            (),
+            None,
+            0,
+        )
     cores = _cores(x.device)
     p = _tiles(t, groups, cores)
     padded = p.m * p.m_tiles
@@ -1912,5 +1938,17 @@ def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos):
         aq_tensor, asc_tensor, yq_tensor, ysc_tensor, _bind(out),
     )
     art = _artifact(x.device, cores, p, tensors)
-    art(*tensors, block_num=cores)
-    return out[:t] if out_rows != t else out
+    return PreparedAttnEpilogue(
+        inputs,
+        out[:t] if out_rows != t else out,
+        tensors,
+        art,
+        cores,
+    )
+
+
+def run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos):
+    """Apply the two projections to contiguous ND inputs and return BF16 [T, 5120]."""
+    return prepare_attn_epilogue(
+        x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos
+    ).run()

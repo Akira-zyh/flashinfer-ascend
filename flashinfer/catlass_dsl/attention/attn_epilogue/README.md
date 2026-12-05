@@ -45,7 +45,7 @@ out = run(
 
 框架注册的算子 ID 为 `attention.attn_epilogue`，后端实现 ID 为
 `catlass_dsl/attention/attn_epilogue/Ascend950`。实现使用 JIT，注册为
-`NOT_CAPTURABLE`。
+`CAPTURE_SAFE`。
 
 ## 形状与约束
 
@@ -88,6 +88,43 @@ out = cast_bf16(mx_matmul(yq, yscale, wob, descale_wob))
 | `out` | `[T, 5120]` | BF16 | 第二级投影结果 |
 
 直接调用 kernel 时每次返回新分配的输出，不与输入共享存储。
+
+## 图模式
+
+图录制前先用固定输入完成 prepared 创建和一次 warmup，再在调用方的
+`torch.npu.graph` 中仅录制 launch：
+
+```python
+from flashinfer.catlass_dsl.attention.attn_epilogue.attn_epilogue import (
+    prepare_attn_epilogue,
+)
+
+prepared = prepare_attn_epilogue(
+    x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos
+)
+graph = torch.npu.NPUGraph()
+with torch.npu.graph(graph, stream=capture_stream, auto_dispatch_capture=False):
+    out = prepared.run()
+
+graph.replay()
+torch.npu.synchronize()
+```
+
+`prepared.run()` 复用固定输入绑定、私有 workspace、编译 artifact 和输出
+存储。图重放只重新执行 device kernel，不执行 Python 侧 planning、tiling、
+DLPack 绑定或 allocation。重放复用同一输入地址和输出地址；调用方可在
+capture 后原地更新这些固定 tensor 的内容再 replay。
+
+也可通过注册的 runner 使用同一计划：
+
+```python
+runner.prepare(*inputs)
+with torch.npu.graph(graph):
+    out = runner(*inputs)
+```
+
+图模式注册能力为 `CAPTURE_SAFE`，不需要 replay 参数更新。输入 tensor
+地址、shape、dtype 和 stream 设备必须在 capture 与 replay 间保持不变。
 
 ## 执行与内存
 

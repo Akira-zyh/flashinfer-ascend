@@ -9,6 +9,7 @@ from flashinfer.runtime import (
     Backend, CompileMode, DispatchError, GraphCapability, HardwareSignature,
     InputSignature, dispatch, get_global_registry,
 )
+from flashinfer.npu import graph_requirements
 from tests.inventory.attn_epilogue import KERNELS as ATTN_EPILOGUE_KERNELS
 
 
@@ -20,7 +21,8 @@ def test_attn_epilogue_catalog(monkeypatch):
     descriptor = get_global_registry().get(KERNEL.kernel_id)
     assert descriptor.backend == Backend.CATLASS_DSL
     assert descriptor.compile_mode == CompileMode.JIT
-    assert descriptor.graph_capability == GraphCapability.NOT_CAPTURABLE
+    assert descriptor.graph_capability == GraphCapability.CAPTURE_SAFE
+    assert graph_requirements(KERNEL.kernel_id) == (GraphCapability.CAPTURE_SAFE, ())
     assert (
         descriptor.source.locator
         == "catlass_dsl/attention/attn_epilogue/attn_epilogue.py"
@@ -120,3 +122,47 @@ def test_generic_pipeline_on_device(monkeypatch, t, ng):
     assert out.shape == (t, 5120)
     assert out.dtype == torch.bfloat16
     assert torch.equal(out.cpu(), torch.zeros((t, 5120), dtype=torch.bfloat16))
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+def test_graph_capture_replay_matches_eager(monkeypatch):
+    import torch
+
+    from flashinfer.catlass_dsl.attention.attn_epilogue.attn_epilogue import run
+
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
+    device = torch.device(
+        "npu", int(os.environ.get("FLASHINFER_TEST_NPU_DEVICE", "0"))
+    )
+    torch.npu.set_device(device)
+    descriptor = get_global_registry().get(KERNEL.kernel_id)
+    args = _make_inputs(device, 96, 8)
+    args[1].view(torch.uint8).fill_(0x20)
+    args[2].view(torch.uint8).fill_(0x20)
+
+    prepared = descriptor.runner.prepare(*args)
+    assert all(left is right for left, right in zip(prepared.inputs, args))
+    graph = torch.npu.NPUGraph()
+    capture_stream = torch.npu.Stream(device=device)
+    with torch.npu.graph(
+        graph, stream=capture_stream, auto_dispatch_capture=False
+    ):
+        captured = descriptor.runner(*args)
+    torch.npu.synchronize()
+    assert captured is prepared.output
+    assert torch.count_nonzero(captured).item() == 0
+
+    ramp = torch.linspace(
+        -0.5, 0.5, steps=args[0].numel(), dtype=torch.float32
+    ).to(torch.bfloat16).reshape_as(args[0])
+    args[0].copy_(ramp)
+    torch.npu.synchronize()
+    expected = run(*args)
+    torch.npu.synchronize()
+    assert torch.count_nonzero(expected).item() > 0
+
+    captured.zero_()
+    graph.replay()
+    torch.npu.synchronize()
+    assert torch.equal(captured, expected)

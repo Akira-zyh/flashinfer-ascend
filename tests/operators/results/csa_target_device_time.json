@@ -1,0 +1,223 @@
+{
+  "case": {
+    "T": 256,
+    "query_dtype": "bfloat16",
+    "heads_q": 64,
+    "heads_kv": 1,
+    "head_dim": 512,
+    "ori_kv_dtype": "FP8 E4M3FN (544B record)",
+    "cmp_kv_dtype": "FP4 E2M1 (320B record)",
+    "kv_len": 131072,
+    "cmp_len": 65536,
+    "page_size": 128,
+    "window": 128,
+    "topk": 512,
+    "cmp_ratio": 2,
+    "layout_q": "TND",
+    "layout_kv": "PA_BBND",
+    "sinks": true,
+    "mask": {
+      "ori_mask_mode": 4,
+      "ori_win_left": 127,
+      "ori_win_right": 0,
+      "cmp_mask_mode": 3
+    },
+    "topk_value_mode": 1,
+    "scenario": "SWA+DSA / CSA",
+    "n_ori_pages": 1024,
+    "n_cmp_pages": 512
+  },
+  "environment": {
+    "torch": "2.10.0+cpu",
+    "torch_npu": "2.10.0",
+    "python": "3.11.18",
+    "device": "npu:0",
+    "device_name": "Ascend950PR_9579",
+    "ascend_home": "/usr/local/Ascend/cann-9.2.0-beta.2"
+  },
+  "method": {
+    "source": "torch_npu.profiler (CANN profiling) -> ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+    "metric": "kernel_details.csv Duration(us); 主口径 = 总 Duration / 调用次数 (per_call)，graph.replay 的 Step Id 分组不单独作为依据",
+    "steps": 20,
+    "warmup": 5,
+    "modes": [
+      "eager",
+      "graph"
+    ],
+    "note": "首次 runner 调用含 JIT 编译，warmup 后才开始采集；非 Event 墙钟"
+  },
+  "correctness": {
+    "compile_host_s": 2.361,
+    "payload_change_reflected": true,
+    "sparse_index_change_reflected": true
+  },
+  "profiling_device_time": {
+    "eager": {
+      "profiler_output": "/tmp/csa_prof_eager_tj6mkagf/ascend-950pr-223-2-2_1777886_20261214204403496_ascend_pt/ASCEND_PROFILER_OUTPUT",
+      "kernel_details_csv": "/tmp/csa_prof_eager_tj6mkagf/ascend-950pr-223-2-2_1777886_20261214204403496_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "kernel_count": 180,
+      "calls": 20,
+      "device_kernel_total_us": 3624.325,
+      "per_call_device_kernel_total_us": 181.2163,
+      "per_call_device_kernel_total_ms": 0.181216,
+      "per_step_device_kernel_total_us": {
+        "unit": "us",
+        "n": 20,
+        "min": 176.695,
+        "p50": 181.332,
+        "mean": 181.2163,
+        "p90": 184.018,
+        "max": 185.375
+      },
+      "per_step_device_kernel_total_ms": {
+        "unit": "ms",
+        "n": 20,
+        "min": 0.1767,
+        "p50": 0.1813,
+        "mean": 0.1812,
+        "p90": 0.184,
+        "max": 0.1854
+      },
+      "kernels": [
+        {
+          "name": "sparse_flash_mla_csa_batched_kernel",
+          "type": "sparse_flash_mla_csa_batched_kernel",
+          "count": 20,
+          "total_us": 3435.083,
+          "avg_us": 171.7542,
+          "min_us": 168.462,
+          "max_us": 174.325,
+          "ratio_pct": 94.779
+        },
+        {
+          "name": "aclnnCumsum_CumsumAiCore_Cumsum",
+          "type": "Cumsum",
+          "count": 40,
+          "total_us": 58.638,
+          "avg_us": 1.4659,
+          "min_us": 1.103,
+          "max_us": 2.048,
+          "ratio_pct": 1.618
+        },
+        {
+          "name": "aclnnInplaceFillScalar_FillAiCore_Fill",
+          "type": "Fill",
+          "count": 40,
+          "total_us": 46.922,
+          "avg_us": 1.173,
+          "min_us": 0.923,
+          "max_us": 2.19,
+          "ratio_pct": 1.295
+        },
+        {
+          "name": "aclnnCumsum_CastAiCore_Cast",
+          "type": "Cast",
+          "count": 40,
+          "total_us": 45.651,
+          "avg_us": 1.1413,
+          "min_us": 0.812,
+          "max_us": 1.794,
+          "ratio_pct": 1.26
+        },
+        {
+          "name": "aclnnInplaceCopy_CastAiCore_Cast",
+          "type": "Cast",
+          "count": 40,
+          "total_us": 38.031,
+          "avg_us": 0.9508,
+          "min_us": 0.791,
+          "max_us": 1.534,
+          "ratio_pct": 1.049
+        }
+      ],
+      "operator_device_total_us": {
+        "sum_us": 378.484,
+        "max_us": 3.418,
+        "rows": 440
+      },
+      "prof_dir": "/tmp/csa_prof_eager_tj6mkagf"
+    },
+    "graph": {
+      "profiler_output": "/tmp/csa_prof_graph_jb05wsjz/ascend-950pr-223-2-2_1777886_20261214204408155_ascend_pt/ASCEND_PROFILER_OUTPUT",
+      "kernel_details_csv": "/tmp/csa_prof_graph_jb05wsjz/ascend-950pr-223-2-2_1777886_20261214204408155_ascend_pt/ASCEND_PROFILER_OUTPUT/kernel_details.csv",
+      "kernel_count": 180,
+      "calls": 20,
+      "device_kernel_total_us": 3566.677,
+      "per_call_device_kernel_total_us": 178.3339,
+      "per_call_device_kernel_total_ms": 0.178334,
+      "per_step_device_kernel_total_us": {
+        "unit": "us",
+        "n": 2,
+        "min": 181.078,
+        "p50": 3385.599,
+        "mean": 1783.3385,
+        "p90": 3385.599,
+        "max": 3385.599
+      },
+      "per_step_device_kernel_total_ms": {
+        "unit": "ms",
+        "n": 2,
+        "min": 0.1811,
+        "p50": 3.3856,
+        "mean": 1.7833,
+        "p90": 3.3856,
+        "max": 3.3856
+      },
+      "kernels": [
+        {
+          "name": "sparse_flash_mla_csa_batched_kernel",
+          "type": "sparse_flash_mla_csa_batched_kernel",
+          "count": 20,
+          "total_us": 3425.589,
+          "avg_us": 171.2794,
+          "min_us": 169.704,
+          "max_us": 173.454,
+          "ratio_pct": 96.044
+        },
+        {
+          "name": "aclnnCumsum_CumsumAiCore_Cumsum",
+          "type": "Cumsum",
+          "count": 40,
+          "total_us": 45.334,
+          "avg_us": 1.1333,
+          "min_us": 0.952,
+          "max_us": 1.704,
+          "ratio_pct": 1.271
+        },
+        {
+          "name": "aclnnInplaceFillScalar_FillAiCore_Fill",
+          "type": "Fill",
+          "count": 40,
+          "total_us": 37.13,
+          "avg_us": 0.9283,
+          "min_us": 0.825,
+          "max_us": 2.9,
+          "ratio_pct": 1.041
+        },
+        {
+          "name": "aclnnCumsum_CastAiCore_Cast",
+          "type": "Cast",
+          "count": 40,
+          "total_us": 30.806,
+          "avg_us": 0.7702,
+          "min_us": 0.709,
+          "max_us": 1.465,
+          "ratio_pct": 0.864
+        },
+        {
+          "name": "aclnnInplaceCopy_CastAiCore_Cast",
+          "type": "Cast",
+          "count": 40,
+          "total_us": 27.818,
+          "avg_us": 0.6955,
+          "min_us": 0.661,
+          "max_us": 0.842,
+          "ratio_pct": 0.78
+        }
+      ],
+      "operator_device_total_us": null,
+      "prof_dir": "/tmp/csa_prof_graph_jb05wsjz"
+    }
+  },
+  "errors": {}
+}

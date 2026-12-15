@@ -14,6 +14,8 @@ import torch
 import torch_npu
 from catlass.tla.runtime import from_dlpack
 
+from flashinfer.operators.attention.attn_prologue.operator import KV_CACHE_ROW_BYTES, valid_kv_cache_shape
+
 from .runner import _bind_launch
 
 
@@ -377,6 +379,7 @@ def _finish_first_vector_range(
     sine = _ub_row(tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 32), 64)
     cosine = _ub_row(tla.allocate(64, tla.Float32, tla.AddressSpace.ub, 32), 64)
     _use_instruction_saturation()
+    capacity = tla.Int64(cache.origin_shape[0])
     for task in tla.range(worker, 2 * count, workers):
         row = first_row + task // 2
         if task % 2 == 0:
@@ -414,7 +417,7 @@ def _finish_first_vector_range(
         else:
             slot = indices[row]
             nonnegative = slot >= tla.Int64(0)
-            below_capacity = slot < tla.Int64(24011136)
+            below_capacity = slot < capacity
             if nonnegative and below_capacity:
                 source = _ub_row(src_ptr, 512)
                 weights = _ub_row(gamma_ptr, 512)
@@ -1362,8 +1365,6 @@ def _attn_prologue_paired(
 
 _FP8 = torch.float8_e4m3fn
 _E8M0 = torch.float8_e8m0fnu
-_CACHE_SHAPE = (187587, 128, 1, 544)
-_CACHE_SLOTS = 187587 * 128
 _FIXED_EPS = 1e-6
 _QB_TOKEN_TILE = 128
 _SMALL_QB_CUBE_BLOCKS = 28
@@ -1537,11 +1538,12 @@ def _finish_dt_kv(
     sine = _ub_row(sin_local, 64)
     cosine = _ub_row(cos_local, 64)
     _use_instruction_saturation()
+    capacity = tla.Int64(cache.origin_shape[0])
     for task in tla.range(worker, 2 * indices.origin_shape[0], 2 * workers):
         row = task // 2
         slot = indices[row]
         nonnegative = slot >= tla.Int64(0)
-        below_capacity = slot < tla.Int64(24011136)
+        below_capacity = slot < capacity
         if nonnegative and below_capacity:
             source = _ub_row(src_ptr, 512)
             weights = _ub_row(gamma_ptr, 512)
@@ -2672,20 +2674,23 @@ def _model_inputs(x, descale_x, wqa, wqb, wkv, sa, sb, skv, gamma_qr, gamma_kv, 
         ("sin", sin, (tokens, 1, 1, 64), torch.float32),
         ("cos", cos, (tokens, 1, 1, 64), torch.float32),
         ("index", index, (tokens,), torch.int64),
-        ("cache", cache, _CACHE_SHAPE, _FP8),
+        ("cache", cache, None, _FP8),
     )
     for name, tensor, shape, dtype in specs:
         if not isinstance(tensor, torch.Tensor) or tensor.dtype != dtype:
             raise TypeError(f"{name} must be a {dtype} tensor")
-        if tuple(tensor.shape) != shape or tensor.device != x.device:
-            raise ValueError(f"{name} must have shape {shape} on {x.device}")
+        valid_shape = valid_kv_cache_shape(tensor.shape) if shape is None else tuple(tensor.shape) == shape
+        if not valid_shape or tensor.device != x.device:
+            expected = "[P,B,1,544] with P and B positive" if shape is None else shape
+            raise ValueError(f"{name} must have shape {expected} on {x.device}")
         if not tensor.is_contiguous() or tensor.storage_offset() or torch_npu.get_npu_format(tensor) not in (0, 2):
             raise ValueError(f"{name} must use contiguous ND storage at offset 0")
     backing = cache.untyped_storage().data_ptr()
     if any(tensor.untyped_storage().data_ptr() == backing for _, tensor, _, _ in specs[:-1]):
         raise ValueError("cache may not share storage with a read-only input")
 
-    valid = [slot for slot in index.tolist() if 0 <= slot < _CACHE_SLOTS]
+    cache_slots = cache.shape[0] * cache.shape[1]
+    valid = [slot for slot in index.tolist() if 0 <= slot < cache_slots]
     if len(set(valid)) != len(valid):
         raise ValueError("cache index must be unique among valid slots")
     return tokens
@@ -2729,7 +2734,8 @@ def _contracts(tokens, *, fused=False):
         "qr8": ((aligned, 1280), torch.uint8, row, (aligned, 1280), f8),
         "sqr": ((aligned, 20), torch.int16, row, (aligned, 20), tla.UInt16),
         "sqr_mx": ((aligned, 40), torch.uint8, scale_a, (aligned, 40), e8m0),
-        "cache": ((_CACHE_SLOTS, 544), torch.uint8, row, (_CACHE_SLOTS, 544), f8),
+        # Bind the cache's actual shape. The compile-only fixture needs one row.
+        "cache": ((1, KV_CACHE_ROW_BYTES), torch.uint8, row, None, f8),
         "wb": ((32768 * 1280,), torch.uint8, row, (32768 * 1280,), f8),
         "sb": ((32768, 40), torch.uint8, scale_b, (40, 32768), e8m0),
         "q": ((q_rows, 32768), torch.bfloat16, row, (q_rows, 32768), bf16),
@@ -2738,6 +2744,8 @@ def _contracts(tokens, *, fused=False):
 
 def _bind_tensor(tensor, contract):
     _, _, layout, shape, dtype = contract
+    if shape is None:
+        shape = tuple(tensor.shape)
     return from_dlpack(tensor, layout_tag=layout, origin_shape=shape, element_type=dtype).mark_layout_dynamic()
 
 
@@ -3003,7 +3011,7 @@ def prepare_attn_prologue(
         "qr8": empty((aligned, 1280), torch.uint8),
         "sqr": sqr,
         "sqr_mx": sqr.view(torch.uint8),
-        "cache": cache.view(torch.uint8).reshape(_CACHE_SLOTS, 544),
+        "cache": cache.view(torch.uint8).view(-1, KV_CACHE_ROW_BYTES),
         "sb": sb.view(torch.uint8).reshape(32768, 40),
         "q": empty((q_rows, 32768), torch.bfloat16),
     }

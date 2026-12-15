@@ -34,12 +34,19 @@ def test_attn_prologue_catalog(monkeypatch):
     assert dispatch(
         replace(signature, shapes=large_shapes), HardwareSignature("Ascend950", 32), kernel_id=kernel.kernel_id,
     ).kernel_id == kernel.kernel_id
+    assert dispatch(
+        replace(signature, shapes=(*signature.shapes[:-1], (2, 17, 1, 544))),
+        HardwareSignature("Ascend950", 28), kernel_id=kernel.kernel_id,
+    ).kernel_id == kernel.kernel_id
     for updated, message in (
         (replace(signature, physical_layouts=("ND", "NZ") + ("ND",) * 12), "requires ND inputs"),
         (replace(signature, shapes=((0, 5120), *signature.shapes[1:])), "requires T > 0"),
         (replace(signature, shapes=(signature.shapes[0], (96, 160), *signature.shapes[2:])),
          "fixed MXFP8 model shapes"),
-        (replace(signature, shapes=(*signature.shapes[:-1], (2, 128, 1, 544))), "fixed MXFP8 model shapes"),
+        (replace(signature, shapes=(*signature.shapes[:-1], (0, 128, 1, 544))), "requires KV cache shape"),
+        (replace(signature, shapes=(*signature.shapes[:-1], (2, 0, 1, 544))), "requires KV cache shape"),
+        (replace(signature, shapes=(*signature.shapes[:-1], (2, 17, 2, 544))), "requires KV cache shape"),
+        (replace(signature, shapes=(*signature.shapes[:-1], (2, 17, 1, 512))), "requires KV cache shape"),
     ):
         with pytest.raises(DispatchError, match=message):
             dispatch(updated, HardwareSignature("Ascend950", 28), kernel_id=kernel.kernel_id)
@@ -72,8 +79,7 @@ def _make_attn_prologue_inputs(device, tokens):
     sin = torch.ones((tokens, 1, 1, dr), dtype=torch.float32, device=device)
     cos = torch.zeros_like(sin)
     slots = torch.arange(0, 2 * tokens, 2, dtype=torch.int64, device=device)
-    cache = torch.empty((187587, 128, 1, d + d // 16), dtype=torch.uint8, device=device)
-    cache.view(-1, 544)[:2 * tokens].fill_(0xA4)
+    cache = torch.full((1, 2 * tokens, 1, d + d // 16), 0xA4, dtype=torch.uint8, device=device)
     return (x, descale_x, *weights, *scales, *norm, sin, cos, slots, cache.view(torch.float8_e4m3fn))
 
 
@@ -184,6 +190,57 @@ def test_attention_prologue_on_nondefault_stream(monkeypatch, npu_device, tokens
     expected_cache[::2] = torch.cat((payload, scale))
     assert torch.equal(first_cache, cache)
     torch.testing.assert_close(cache.cpu(), expected_cache, rtol=0, atol=0)
+
+
+@pytest.mark.real_compile
+@pytest.mark.requires_soc("Ascend950")
+@pytest.mark.parametrize("tokens,cube_limit", ((32, None), (257, None), (257, 28)))
+def test_kv_cache_capacity_is_bound_at_launch(monkeypatch, npu_device, tokens, cube_limit):
+    import torch
+
+    from flashinfer.catlass_dsl.attention.attn_prologue import attn_prologue as operator
+
+    if cube_limit is not None:
+        cube, vector = operator._core_counts(npu_device)
+        caps = min(cube, cube_limit), min(vector, 2 * cube_limit)
+        monkeypatch.setattr(operator, "_core_counts", lambda _device: caps)
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
+    runner = get_global_registry().get(ATTN_PROLOGUE_KERNELS[0].kernel_id).runner
+    stream = torch.npu.Stream(device=npu_device)
+    with torch.npu.stream(stream):
+        inputs = _make_attn_prologue_inputs(npu_device, tokens)[:-2]
+        slots = torch.full((tokens,), -1, dtype=torch.int64, device=npu_device)
+        slots[:7] = torch.tensor([0, 5, 6, 15, 16, 16, 1 << 40], dtype=torch.int64, device=npu_device)
+        backing = torch.full((17, 544), 0xA4, dtype=torch.uint8, device=npu_device)
+        large = backing[:16].view(2, 8, 1, 544).view(torch.float8_e4m3fn)
+        small = backing[:6].view(2, 3, 1, 544).view(torch.float8_e4m3fn)
+
+        prepared_large = runner.prepare(*inputs, slots, large)
+        large_outputs = prepared_large.run()
+        expected = backing.clone()
+        assert (expected[[0, 5, 6, 15]] != 0xA4).any(dim=1).all().item()
+        assert (expected[16] == 0xA4).all().item()
+
+        prepared_small = runner.prepare(*inputs, slots, small)
+        assert prepared_small._launches[0][0] is prepared_large._launches[0][0]
+        backing.fill_(0xA4)
+        assert all(torch.equal(a, b) for a, b in zip(prepared_small.run(), large_outputs, strict=True))
+        assert torch.equal(backing[[0, 5]], expected[[0, 5]])
+        assert (backing[6:] == 0xA4).all().item()
+
+        graph = torch.npu.NPUGraph()
+        with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=False):
+            runner(*inputs, slots, small)
+        backing.fill_(0xA4)
+        graph.replay()
+        stream.synchronize()
+        assert torch.equal(backing[[0, 5]], expected[[0, 5]])
+        assert (backing[6:] == 0xA4).all().item()
+
+        duplicate = slots.clone()
+        duplicate[1] = 0
+        with pytest.raises(ValueError, match="unique among valid slots"):
+            runner.prepare(*inputs, duplicate, small)
 
 
 @pytest.mark.real_compile

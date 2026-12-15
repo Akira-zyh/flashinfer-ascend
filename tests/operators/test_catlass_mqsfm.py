@@ -66,7 +66,7 @@ def _arguments(heads=64, ori_bytes=544, cmp_bytes=320, ratio=4, sinks=True):
         cu_seqlens_ori_kv=None,
         cu_seqlens_cmp_kv=None,
         seqused_q=torch.empty((1,), dtype=torch.int32, **meta),
-        seqused_ori_kv=None,
+        seqused_ori_kv=torch.empty((1,), dtype=torch.int32, **meta),
         seqused_cmp_kv=(
             None if cmp_bytes is None
             else torch.empty((1,), dtype=torch.int32, **meta)

@@ -14,7 +14,7 @@ KERNELS = (
             specializations=(("tensor_contract", ("supported",)),),
             shape_ranges=shape_ranges(
                 (("Tokens", "Heads", "D"),),
-                {"Tokens": (1, 8192), "Heads": (1, 128), "D": (512, 512)},
+                {"Tokens": (1, 16384), "Heads": (1, 128), "D": (512, 512)},
             ),
         ),
         backend="catlass_dsl",

@@ -3,6 +3,13 @@
 from flashinfer.operators.definition import OperatorDefinition
 
 
+KV_CACHE_ROW_BYTES = 544
+
+
+def valid_kv_cache_shape(shape):
+    return len(shape) == 4 and shape[0] > 0 and shape[1] > 0 and shape[2:] == (1, KV_CACHE_ROW_BYTES)
+
+
 OPERATOR = OperatorDefinition(
     name="attn_prologue",
     domain="attention",

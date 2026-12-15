@@ -1,6 +1,6 @@
 """Ascend950 MXFP8 attention prologue using the CATLASS Python JIT compiler."""
 
-from flashinfer.operators.attention.attn_prologue.operator import OPERATOR
+from flashinfer.operators.attention.attn_prologue.operator import OPERATOR, valid_kv_cache_shape
 from flashinfer.operators.author_api import CatlassDslImplementation, PythonKernel, Support
 from flashinfer.runtime import GraphCapability
 from flashinfer.runtime.schema import GraphReplaySpec
@@ -36,12 +36,14 @@ def _admit_model(signature):
     tokens = signature.shapes[0][0] if signature.shapes and signature.shapes[0] else 0
     if tokens < 1:
         return ("attention prologue requires T > 0",)
-    if signature.shapes != (
+    if signature.shapes[:-1] != (
         (tokens, 5120), (tokens, 80, 2), (1280, 5120), (32768, 1280), (512, 5120),
         (1280, 80, 2), (32768, 20, 2), (512, 80, 2), (1280,), (512,),
-        (tokens, 1, 1, 64), (tokens, 1, 1, 64), (tokens,), (187587, 128, 1, 544),
+        (tokens, 1, 1, 64), (tokens, 1, 1, 64), (tokens,),
     ):
         return ("attention prologue requires the fixed MXFP8 model shapes",)
+    if not valid_kv_cache_shape(signature.shapes[-1]):
+        return ("attention prologue requires KV cache shape [P,B,1,544] with P and B positive",)
     return ()
 
 

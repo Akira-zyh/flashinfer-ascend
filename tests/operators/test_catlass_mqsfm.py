@@ -15,8 +15,8 @@ from flashinfer.npu import graph_requirements
 from tests.production_inventory import SMOKE_SIGNATURES
 
 
-OP = "ascendc.mixed_quant_sparse_flash_mla_catlass"
-KERNEL_ID = "catlass_dsl/attention/mixed_quant_sparse_flash_mla_catlass/Ascend950"
+OP = "ascendc.mixed_quant_sparse_flash_mla"
+KERNEL_ID = "catlass_dsl/attention/mixed_quant_sparse_flash_mla/Ascend950"
 
 
 def test_catlass_explicit_selection_keeps_hardware_gate(monkeypatch):
@@ -41,7 +41,7 @@ def test_catlass_explicit_selection_keeps_hardware_gate(monkeypatch):
         dispatch(signature, hardware, backend="catlass_dsl")
 
 
-def _arguments(heads=64, ori_bytes=544, cmp_bytes=320, ratio=4, sinks=True):
+def _arguments(heads=64, ori_bytes=528, cmp_bytes=288, ratio=2, sinks=True):
     import torch
 
     meta = dict(device="meta")
@@ -52,7 +52,6 @@ def _arguments(heads=64, ori_bytes=544, cmp_bytes=320, ratio=4, sinks=True):
             None if cmp_bytes is None
             else torch.empty((1, 128, 1, cmp_bytes), dtype=torch.uint8, **meta)
         ),
-        ori_sparse_indices=None,
         cmp_sparse_indices=(
             None if cmp_bytes is None
             else torch.empty((32, 512), dtype=torch.int32, **meta)
@@ -72,12 +71,10 @@ def _arguments(heads=64, ori_bytes=544, cmp_bytes=320, ratio=4, sinks=True):
             else torch.empty((1,), dtype=torch.int32, **meta)
         ),
         cmp_residual_kv=None,
-        ori_topk_length=None,
         cmp_topk_length=None,
         sinks=(
             torch.empty((heads,), dtype=torch.float32, **meta) if sinks else None
         ),
-        metadata=None,
         cmp_ratio=ratio,
         ori_mask_mode=4,
         ori_win_left=127,
@@ -86,7 +83,7 @@ def _arguments(heads=64, ori_bytes=544, cmp_bytes=320, ratio=4, sinks=True):
 
 
 def test_metadata_contract_accepts_reviewed_scenario():
-    from flashinfer.operators.attention.mixed_quant_sparse_flash_mla_catlass.operator import (
+    from flashinfer.operators.attention.mixed_quant_sparse_flash_mla.operator import (
         metadata_reason,
     )
 
@@ -95,7 +92,7 @@ def test_metadata_contract_accepts_reviewed_scenario():
 
 def test_metadata_contract_accepts_causal_cmp_with_window():
     """真实 CSA 组合：滑窗原始侧(4) + causal 压缩侧(3) 必须被公共入口放行。"""
-    from flashinfer.operators.attention.mixed_quant_sparse_flash_mla_catlass.operator import (
+    from flashinfer.operators.attention.mixed_quant_sparse_flash_mla.operator import (
         metadata_reason,
     )
 
@@ -104,7 +101,7 @@ def test_metadata_contract_accepts_causal_cmp_with_window():
 
 @pytest.mark.parametrize("heads", [1, 4, 64, 128])
 def test_metadata_contract_accepts_head_range(heads):
-    from flashinfer.operators.attention.mixed_quant_sparse_flash_mla_catlass.operator import (
+    from flashinfer.operators.attention.mixed_quant_sparse_flash_mla.operator import (
         metadata_reason,
     )
 
@@ -112,7 +109,7 @@ def test_metadata_contract_accepts_head_range(heads):
 
 
 def test_metadata_contract_accepts_optional_cmp():
-    from flashinfer.operators.attention.mixed_quant_sparse_flash_mla_catlass.operator import (
+    from flashinfer.operators.attention.mixed_quant_sparse_flash_mla.operator import (
         metadata_reason,
     )
 
@@ -126,13 +123,14 @@ def test_metadata_contract_accepts_optional_cmp():
     "change, reason",
     [
         (dict(heads=129), "1..128 query heads"),
-        (dict(ori_bytes=641), "544-byte"),
-        (dict(ratio=0), "cmp_ratio must be positive"),
+        (dict(ori_bytes=641), "528-byte"),
+        (dict(ratio=0), "cmp_ratio must be 1 or 2"),
+        (dict(ratio=3), "cmp_ratio must be 1 or 2"),
         (dict(sinks=False, cmp_bytes=None), "supported"),
     ],
 )
 def test_metadata_contract_rejects_unsupported_metadata(change, reason):
-    from flashinfer.operators.attention.mixed_quant_sparse_flash_mla_catlass.operator import (
+    from flashinfer.operators.attention.mixed_quant_sparse_flash_mla.operator import (
         metadata_reason,
     )
 
@@ -144,13 +142,13 @@ def _device_arguments(device):
 
     batch = 8
     q = torch.zeros((32, 64, 512), dtype=torch.bfloat16, device=device)
-    ori_kv = torch.zeros((16, 128, 1, 544), dtype=torch.uint8, device=device)
-    records = ori_kv.reshape(-1, 544)
+    ori_kv = torch.zeros((16, 128, 1, 528), dtype=torch.uint8, device=device)
+    records = ori_kv.reshape(-1, 528)
     records[:, :512] = 0x38
-    records[:, 512:] = torch.tensor(
-        (0x80, 0x3F), dtype=torch.uint8, device=device
-    ).repeat(16)
-    cmp_kv = torch.zeros((8, 128, 1, 320), dtype=torch.uint8, device=device)
+    records[:, 512:528] = torch.full(
+        (16,), 0x7F, dtype=torch.uint8, device=device
+    )
+    cmp_kv = torch.zeros((8, 128, 1, 288), dtype=torch.uint8, device=device)
     cmp_indices = torch.zeros((32, 512), dtype=torch.int32, device=device)
     ori_table = torch.arange(16, dtype=torch.int32, device=device).reshape(
         8, 2
@@ -222,17 +220,17 @@ def test_graph_capture_replay_matches_eager(monkeypatch):
 
 
 def _device_arguments_records(device):
-    """544B ori + 无 cmp 的 SWA mask4 decode（4 行/序列）。"""
+    """528B ori + 无 cmp 的 SWA mask4 decode（4 行/序列）。"""
     import torch
 
     batch = 8
     q = torch.zeros((32, 64, 512), dtype=torch.bfloat16, device=device)
-    ori_kv = torch.zeros((16, 128, 1, 544), dtype=torch.uint8, device=device)
-    records = ori_kv.reshape(-1, 544)
+    ori_kv = torch.zeros((16, 128, 1, 528), dtype=torch.uint8, device=device)
+    records = ori_kv.reshape(-1, 528)
     records[:, :512] = 0x38
-    records[:, 512:] = torch.tensor(
-        (0x80, 0x3F), dtype=torch.uint8, device=device
-    ).repeat(16)
+    records[:, 512:528] = torch.full(
+        (16,), 0x7F, dtype=torch.uint8, device=device
+    )
     ori_table = torch.arange(16, dtype=torch.int32, device=device).reshape(
         8, 2
     ).repeat(1, 32)
@@ -264,12 +262,12 @@ def _device_arguments_records(device):
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
 def test_records_match_dense_decode(monkeypatch):
-    """544B 记录经设备反量化后应与 torch 解码 + 稠密主计算逐位一致。"""
+    """528B 记录经设备反量化后应与 torch 解码 + 稠密主计算逐位一致。"""
     import os
 
     import torch
 
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as dense,
     )
 
@@ -330,24 +328,24 @@ def test_records_graph_capture_replay(monkeypatch):
 
 
 def _device_arguments_csa_records(device):
-    """544B ori + 320B cmp 的 CSA decode（TND、每序列 4 行），命中融合路径。"""
+    """528B ori + 288B cmp 的 CSA decode（TND、每序列 4 行），命中融合路径。"""
     import torch
 
     batch = 2
     q = torch.randn((8, 64, 512), dtype=torch.bfloat16, device=device) * 0.1
-    ori_kv = torch.zeros((4, 128, 1, 544), dtype=torch.uint8, device=device)
-    records = ori_kv.reshape(-1, 544)
+    ori_kv = torch.zeros((4, 128, 1, 528), dtype=torch.uint8, device=device)
+    records = ori_kv.reshape(-1, 528)
     records[:, :512] = 0x38
     records[: records.shape[0] // 2, :512] = 0x30  # 前两页与后两页不同，便于验证换表
-    records[:, 512:] = torch.tensor(
-        (0x80, 0x3F), dtype=torch.uint8, device=device
-    ).repeat(16)
-    cmp_kv = torch.zeros((2, 128, 1, 320), dtype=torch.uint8, device=device)
-    compressed = cmp_kv.reshape(-1, 320)
+    records[:, 512:528] = torch.full(
+        (16,), 0x7F, dtype=torch.uint8, device=device
+    )
+    cmp_kv = torch.zeros((2, 128, 1, 288), dtype=torch.uint8, device=device)
+    compressed = cmp_kv.reshape(-1, 288)
     compressed[:, :256] = 0x11
-    compressed[:, 256:] = torch.tensor(
-        (0x80, 0x3F), dtype=torch.uint8, device=device
-    ).repeat(32)
+    compressed[:, 256:288] = torch.full(
+        (32,), 0x38, dtype=torch.uint8, device=device
+    )
     cmp_indices = torch.zeros((8, 512), dtype=torch.int32, device=device)
     ori_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=device)
     cmp_table = torch.tensor([[0], [1]], dtype=torch.int32, device=device)
@@ -363,7 +361,7 @@ def _device_arguments_csa_records(device):
     )
     options = dict(
         quant_mode=1,
-        cmp_ratio=4,
+        cmp_ratio=2,
         ori_mask_mode=4,
         cmp_mask_mode=0,
         ori_win_left=127,
@@ -393,12 +391,12 @@ def _call_csa_records(module, args, options, run_fn=None):
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
 def test_csa_fused_matches_dense(monkeypatch):
-    """CSA decode 的 544/320 记录直供路径应与 bf16 稠密路径数值一致。"""
+    """CSA decode 的 528/288 记录直供路径应与 bf16 稠密路径数值一致。"""
     import os
 
     import torch
 
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as dense,
     )
 
@@ -417,7 +415,7 @@ def test_csa_fused_matches_dense(monkeypatch):
 
     monkeypatch.setattr(dense, "run", probe)
     out, _ = _call_csa_records(dense, args, options)
-    assert seen["ori"] is args[1], "544 CSA decode should feed records directly"
+    assert seen["ori"] is args[1], "528 CSA decode should feed records directly"
 
     dense_ori = dense.decode_ori_records_torch(args[1])
     dense_cmp = dense.decode_cmp_records_torch(args[2])
@@ -471,7 +469,7 @@ def test_csa_fused_dynamic_block_table(monkeypatch):
 
     import torch
 
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels,
     )
 

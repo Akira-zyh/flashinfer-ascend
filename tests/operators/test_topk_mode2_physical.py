@@ -22,18 +22,18 @@ from tests.operators.test_catlass_mqsfm import KERNEL_ID
 
 
 def _records(n_pages, page, rec_bytes, device, fp4=False):
-    """构造每页 payload 不同的 544B/320B 记录，使物理 slot 对输出敏感。"""
+    """构造每页 payload 不同的 528B/288B 记录，使物理 slot 对输出敏感。"""
     kv = torch.zeros((n_pages, page, 1, rec_bytes), dtype=torch.uint8, device=device)
     r = kv.reshape(-1, rec_bytes)
     if fp4:
         vals = torch.tensor((0x00, 0x11, 0x22, 0x33), dtype=torch.uint8, device=device)
         r[:, :256] = vals[torch.arange(r.shape[0], device=device) % 4][:, None]
-        r[:, 256:] = torch.tensor((0x80, 0x3F), dtype=torch.uint8, device=device).repeat(32)
+        r[:, 256:] = torch.full((32,), 0x38, dtype=torch.uint8, device=device)
     else:
         vals = torch.tensor([0x30, 0x38, 0x3C, 0x40], dtype=torch.uint8, device=device)
         pg = torch.arange(r.shape[0], device=device) // page
         r[:, :512] = vals[(pg + torch.arange(r.shape[0], device=device) % 4) % 4][:, None]
-        r[:, 512:] = torch.tensor((0x80, 0x3F), dtype=torch.uint8, device=device).repeat(16)
+        r[:, 512:] = torch.full((8, 2), 0x7F, dtype=torch.uint8, device=device).reshape(-1)
     return kv
 
 
@@ -48,8 +48,8 @@ def _case(device, T=4, ori_pages=8, page=16, cmp_pages=4, cmp_page=16,
     torch.manual_seed(0)
     bf = torch.bfloat16
     q = (torch.randn((T, 64, 512), dtype=torch.float32, device=device) * 0.05).to(bf)
-    ori = _records(ori_pages, page, 544, device)
-    cmp = _records(cmp_pages, cmp_page, 320, device, fp4=True)
+    ori = _records(ori_pages, page, 528, device)
+    cmp = _records(cmp_pages, cmp_page, 288, device, fp4=True)
     ori_bt, ori_perm = _shuffled_table(ori_pages, device)
     cmp_bt, cmp_perm = _shuffled_table(cmp_pages, device)
     cu_q = torch.tensor([0, T], dtype=torch.int32, device=device)
@@ -76,7 +76,7 @@ def _case(device, T=4, ori_pages=8, page=16, cmp_pages=4, cmp_page=16,
     args = (
         q, ori, cmp, None, phys, ori_bt, cmp_bt,
         cu_q, None, None, used_q, used_ori, used_cmp,
-        None, topk_len, None, sinks, None,
+        None, None, topk_len, sinks, None,
     )
     return dict(q=q, ori=ori, cmp=cmp, phys=phys, logical=None, topk_len=topk_len,
                 cmp_len=cmp_len, options=options, common=common, args=args,
@@ -132,7 +132,7 @@ def _clear(K):
 def test_mode2_matches_mode1_logical(page, cmp_page, cmp_ratio, T, mask, monkeypatch):
     """物理直读与逻辑索引（反查后）结果必须完全一致，且对索引敏感。"""
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as K,
     )
     device = torch.device("npu", int(os.environ.get("FLASHINFER_TEST_NPU_DEVICE", "0")))
@@ -158,7 +158,7 @@ def test_mode2_matches_mode1_logical(page, cmp_page, cmp_ratio, T, mask, monkeyp
 def test_mode2_no_remap_and_constexpr_isolation(monkeypatch):
     """mode=2 不执行反查链，且 mode=1/2 各编译一份 executor。"""
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as K,
     )
     device = torch.device("npu", int(os.environ.get("FLASHINFER_TEST_NPU_DEVICE", "0")))
@@ -193,7 +193,7 @@ def test_mode2_no_remap_and_constexpr_isolation(monkeypatch):
 def test_mode2_graph_replay_dynamic_physical_indices(monkeypatch):
     """图重放：原地更新物理索引后输出随之变化，capture 内无编译/无反查。"""
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as K,
     )
     device = torch.device("npu", int(os.environ.get("FLASHINFER_TEST_NPU_DEVICE", "0")))
@@ -265,7 +265,7 @@ def test_mode2_graph_replay_dynamic_physical_indices(monkeypatch):
 def test_mode2_batched_csa_and_dense_run(monkeypatch):
     """批量 CSA 记录直供路径与 run 裸调稠密路径都支持物理直读。"""
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as K,
     )
     device = torch.device("npu", int(os.environ.get("FLASHINFER_TEST_NPU_DEVICE", "0")))
@@ -294,10 +294,10 @@ def test_mode2_batched_csa_and_dense_run(monkeypatch):
 
 @pytest.mark.real_compile
 @pytest.mark.requires_soc("Ascend950")
-def test_mode2_ori_sparse_indices_os_route(monkeypatch):
-    """ori 侧稀疏索引（OS 路由，544B 记录直供）也必须支持物理直读。"""
+def test_mode2_ori_sparse_indices_route_rejected(monkeypatch):
+    """OS 路由已移除：ori 侧稀疏索引（含物理直读）必须被显式拒绝。"""
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as K,
     )
     device = torch.device("npu", int(os.environ.get("FLASHINFER_TEST_NPU_DEVICE", "0")))
@@ -306,9 +306,6 @@ def test_mode2_ori_sparse_indices_os_route(monkeypatch):
     ori_len = c["args"][1].shape[0] * c["args"][1].shape[1]
     phys = torch.randint(0, ori_len, (4, 64), dtype=torch.int32, device=device)
     phys[:, -8:] = -1
-    batch = torch.zeros((4,), dtype=torch.int32, device=device)
-    logical = K._logical_from_physical(
-        phys, batch, c["args"][5], 16, c["args"][1].shape[0])
     topk_len = torch.full((4,), 56, dtype=torch.int32, device=device)
     kw = dict(
         cu_seqlens_q=c["args"][7], seqused_q=c["args"][10],
@@ -319,19 +316,9 @@ def test_mode2_ori_sparse_indices_os_route(monkeypatch):
         softmax_scale=None, rope_head_dim=64,
     )
 
-    def call(mode, idx):
-        ret = K.run_records(c["q"], 1, ori_kv=c["ori"], ori_sparse_indices=idx,
-                            topk_value_mode=mode, **kw)
-        torch.npu.synchronize()
-        return ret[0] if isinstance(ret, tuple) else ret
-
-    out2 = call(2, phys)
-    out1 = call(1, logical)
-    assert bool(torch.isfinite(out2).all().item())
-    assert (out2.float() - out1.float()).abs().max().item() < 1e-6
-    changed = phys.clone()
-    changed[:, :1] = (changed[:, :1] + 7) % ori_len
-    assert not torch.equal(call(2, changed), out2), "ori 物理索引变化未反映到输出"
+    with pytest.raises(ValueError, match="ori_sparse_indices/ori_topk_length are not supported"):
+        K.run_records(c["q"], 1, ori_kv=c["ori"], ori_sparse_indices=phys,
+                      topk_value_mode=2, **kw)
 
 
 @pytest.mark.real_compile
@@ -339,7 +326,7 @@ def test_mode2_ori_sparse_indices_os_route(monkeypatch):
 def test_mode2_constraints_and_invalid_indices(monkeypatch):
     """非法组合必须显式报错；-1 / 越界项不得触发异常或 NaN。"""
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as K,
     )
     device = torch.device("npu", int(os.environ.get("FLASHINFER_TEST_NPU_DEVICE", "0")))
@@ -351,7 +338,7 @@ def test_mode2_constraints_and_invalid_indices(monkeypatch):
         bad.update(layout_q="BSND", layout_kv="BSND")
         K.run_records(c["q"], 1, ori_kv=c["ori"], cmp_kv=c["cmp"],
                       cmp_sparse_indices=c["phys"], topk_value_mode=2, **bad)
-    with pytest.raises(ValueError, match="requires sparse indices"):
+    with pytest.raises(ValueError, match="cmp_kv requires cmp_sparse_indices"):
         K.run_records(c["q"], 1, ori_kv=c["ori"], cmp_kv=c["cmp"],
                       topk_value_mode=2, **c["common"])
     with pytest.raises(ValueError, match="must be 1 or 2"):

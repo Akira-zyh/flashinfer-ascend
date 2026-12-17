@@ -137,7 +137,7 @@ def test_only_proven_record_declares_capture_and_keeps_others_conservative():
     capture_safe = {
         "catlass_dsl/attention/attn_epilogue/Ascend950",
         "catlass_dsl/attention/attn_prologue/Ascend950",
-        "catlass_dsl/attention/mixed_quant_sparse_flash_mla_catlass/Ascend950",
+        "catlass_dsl/attention/mixed_quant_sparse_flash_mla/Ascend950",
     }
     registry = KernelRegistry(_builtin_descriptors())
     audit_declarations(registry.descriptors())

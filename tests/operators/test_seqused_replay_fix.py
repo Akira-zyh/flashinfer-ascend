@@ -20,7 +20,7 @@ from tests.operators.test_catlass_mqsfm import KERNEL_ID, _device_arguments_reco
 @pytest.mark.requires_soc("Ascend950")
 def test_seqused_inplace_increment_replay_rebuilds_cu(monkeypatch):
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as K,
     )
 

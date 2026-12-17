@@ -6,14 +6,14 @@ dtype / T / page / cmp_ratio / mask / SWA|SWA+DSA / topk_value_mode 展开，
 显式 softmax_scale），共 56 例。
 
 精度判据（不只是 shape/finite）：
-  * 被测路径 ``K.run_records``（544B/320B 记录直供，融合或稠密回退）；
+  * 被测路径 ``K.run_records``（528B/288B 记录直供，融合或稠密回退）；
   * 参考路径 ``K.decode_*_records_torch`` + ``K.run``（同一设备上的稠密
     bf16/fp16 主计算，与被测路径解耦）；
   * ``torch.allclose(atol=5e-3, rtol=5e-3)``，并逐例记录 max_abs_diff；
   * 数据变体必须让输出变化（防止固化 plan 空跑 / 静默复用旧数据）。
 
 与 vllm-ascend 主线对齐的维度：query_dtype bf16/fp16、T 泛化、heads 64/1
-口径（此处 heads=64）、head_dim 512、FP8 E4M3FN 544B / FP4 E2M1 320B、
+口径（此处 heads=64）、head_dim 512、FP8 E4M3FN 528B / FP4 E2M1 288B、
 page 1~1024、TND + PA_BBND、mask 3/4、topk 512、cmp_ratio 1/2、sinks 必选、
 SWA window 128、SWA 与 SWA+DSA、topk_value_mode 1/2。
 """
@@ -22,7 +22,7 @@ import os
 import pytest
 import torch
 
-from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
     kernels as K,
 )
 from tests.operators.test_key_scenarios_coverage import build_case
@@ -128,7 +128,7 @@ def _perturb(args, options, ctx, variant, device):
     x = torch.arange(args[0].numel(), device=device, dtype=torch.float32)
     args[0].copy_((torch.sin(x * 0.37 + variant) * 0.07).reshape(args[0].shape).to(args[0].dtype))
     # ori FP8 E4M3FN 编码变化（scale 保持 0x3F80=1.0）
-    rec = args[1].reshape(-1, 544)
+    rec = args[1].reshape(-1, 528)
     codes = torch.tensor((0x30, 0x38, 0x3C, 0x40), dtype=torch.uint8, device=device)
     pick = (torch.arange(rec.shape[0], device=device) * 13 + 5) % 4
     rec[:, :512] = codes[pick][:, None]
@@ -140,7 +140,7 @@ def _perturb(args, options, ctx, variant, device):
         bt.copy_(_perm(n_pages, device, 3).reshape(1, -1).repeat(bt.shape[0], 1))
     if args[2] is not None:
         # cmp FP4 E2M1 packed pairs 与稀疏索引都重取，物理/逻辑语义各自成立
-        c = args[2].reshape(-1, 320)
+        c = args[2].reshape(-1, 288)
         fp4 = torch.tensor((0x00, 0x11, 0x22, 0x33), dtype=torch.uint8, device=device)
         c[:, :256] = fp4[(torch.arange(c.shape[0], device=device) * 11 + 2) % 4][:, None]
         flat = (torch.arange(args[4].numel(), device=device, dtype=torch.int64) * 7919

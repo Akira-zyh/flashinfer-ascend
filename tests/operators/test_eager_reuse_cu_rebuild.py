@@ -17,7 +17,7 @@ import torch
 
 @pytest.mark.requires_soc("Ascend950")
 def test_eager_cu_buffer_is_live_and_recomputed():
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as K,
     )
 
@@ -59,7 +59,7 @@ def test_eager_reuse_after_inplace_length_change(monkeypatch):
     monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
     from flashinfer.runtime import get_global_registry
     from tests.operators.test_catlass_mqsfm import KERNEL_ID
-    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+    from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
         kernels as K,
     )
 
@@ -70,13 +70,13 @@ def test_eager_reuse_after_inplace_length_change(monkeypatch):
     n_pages, page_size = 4, 128
 
     q = (torch.randn((4, 64, 512), dtype=torch.float32, device=device) * 0.05).to(bf)
-    ori_kv = torch.zeros((n_pages, page_size, 1, 544), dtype=torch.uint8, device=device)
-    records = ori_kv.reshape(-1, 544)
+    ori_kv = torch.zeros((n_pages, page_size, 1, 528), dtype=torch.uint8, device=device)
+    records = ori_kv.reshape(-1, 528)
     vals = torch.tensor([0x30, 0x38, 0x3C, 0x40], dtype=torch.uint8, device=device)
     page = torch.arange(records.shape[0], device=device) // page_size
     records[:, :512] = vals[page % 4][:, None]
-    records[:, 512:] = torch.tensor(
-        (0x80, 0x3F), dtype=torch.uint8, device=device).repeat(16)
+    records[:, 512:528] = torch.full(
+        (16,), 0x7F, dtype=torch.uint8, device=device)
     ori_table = torch.arange(n_pages, dtype=torch.int32, device=device).reshape(1, n_pages)
     cu_q = torch.tensor([0, 4], dtype=torch.int32, device=device)
     used_q = torch.tensor([4], dtype=torch.int32, device=device)

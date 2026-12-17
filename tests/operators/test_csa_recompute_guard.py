@@ -1,7 +1,7 @@
 """CSA online-softmax replay regression (Ascend 950DT / 507011 class).
 
 The synthetic case matches the reported CSA setup: B=64, q_span=4, TND/PA_BBND,
-544B original records page 128, 320B compressed records page 64, ratio=2,
+528B original records page 128, 288B compressed records page 64, ratio=2,
 window=128, topk=512, mask 4/0, sinks=0, scale=1/sqrt(512).  Original KV
 dequantizes to 1 and compressed KV to 0.25; only the constant Q changes.
 Scores above |32| enter the online-softmax replay branch.
@@ -15,7 +15,7 @@ import pytest
 import torch
 import torch_npu  # noqa: F401
 
-from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import kernels as K
+from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import kernels as K
 
 B = 64
 Q_SPAN = 4
@@ -48,15 +48,15 @@ def _case(device, q_value=1.5, mixed=False):
     n_ori_pages = (int(lengths.max().item()) + ORI_PAGE - 1) // ORI_PAGE
     n_cmp_pages = (int(cmp_lengths.max().item()) + CMP_PAGE - 1) // CMP_PAGE
 
-    ori = torch.zeros((n_ori_pages, ORI_PAGE, 1, 544), dtype=torch.uint8, device=device)
-    rec = ori.reshape(-1, 544)
+    ori = torch.zeros((n_ori_pages, ORI_PAGE, 1, 528), dtype=torch.uint8, device=device)
+    rec = ori.reshape(-1, 528)
     rec[:, :512].fill_(0x38)  # E4M3FN 1.0
-    rec[:, 512:].copy_(torch.tensor((0x80, 0x3F), dtype=torch.uint8, device=device).repeat(16))
+    rec[:, 512:].copy_(torch.full((8, 2), 0x7F, dtype=torch.uint8, device=device).reshape(-1))
 
-    cmp = torch.zeros((n_cmp_pages, CMP_PAGE, 1, 320), dtype=torch.uint8, device=device)
-    crec = cmp.reshape(-1, 320)
+    cmp = torch.zeros((n_cmp_pages, CMP_PAGE, 1, 288), dtype=torch.uint8, device=device)
+    crec = cmp.reshape(-1, 288)
     crec[:, :256].fill_(0x11)  # FP4 E2M1 0.5
-    crec[:, 256:].copy_(torch.tensor((0x00, 0x3F), dtype=torch.uint8, device=device).repeat(32))  # BF16 0.5
+    crec[:, 256:288].copy_(torch.full((32,), 0x30, dtype=torch.uint8, device=device))  # E4M3 0.5
 
     ori_bt = torch.arange(n_ori_pages, dtype=torch.int32, device=device).unsqueeze(0).repeat(B, 1)
     cmp_bt = torch.arange(n_cmp_pages, dtype=torch.int32, device=device).unsqueeze(0).repeat(B, 1)

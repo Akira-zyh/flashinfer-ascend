@@ -35,7 +35,7 @@ def test_attn_prologue_catalog(monkeypatch):
         replace(signature, shapes=large_shapes), HardwareSignature("Ascend950", 32), kernel_id=kernel.kernel_id,
     ).kernel_id == kernel.kernel_id
     assert dispatch(
-        replace(signature, shapes=(*signature.shapes[:-1], (2, 17, 1, 544))),
+        replace(signature, shapes=(*signature.shapes[:-1], (2, 17, 1, 528))),
         HardwareSignature("Ascend950", 28), kernel_id=kernel.kernel_id,
     ).kernel_id == kernel.kernel_id
     for updated, message in (
@@ -43,10 +43,11 @@ def test_attn_prologue_catalog(monkeypatch):
         (replace(signature, shapes=((0, 5120), *signature.shapes[1:])), "requires T > 0"),
         (replace(signature, shapes=(signature.shapes[0], (96, 160), *signature.shapes[2:])),
          "fixed MXFP8 model shapes"),
-        (replace(signature, shapes=(*signature.shapes[:-1], (0, 128, 1, 544))), "requires KV cache shape"),
-        (replace(signature, shapes=(*signature.shapes[:-1], (2, 0, 1, 544))), "requires KV cache shape"),
-        (replace(signature, shapes=(*signature.shapes[:-1], (2, 17, 2, 544))), "requires KV cache shape"),
+        (replace(signature, shapes=(*signature.shapes[:-1], (0, 128, 1, 528))), "requires KV cache shape"),
+        (replace(signature, shapes=(*signature.shapes[:-1], (2, 0, 1, 528))), "requires KV cache shape"),
+        (replace(signature, shapes=(*signature.shapes[:-1], (2, 17, 2, 528))), "requires KV cache shape"),
         (replace(signature, shapes=(*signature.shapes[:-1], (2, 17, 1, 512))), "requires KV cache shape"),
+        (replace(signature, shapes=(*signature.shapes[:-1], (2, 17, 1, 544))), "requires KV cache shape"),
     ):
         with pytest.raises(DispatchError, match=message):
             dispatch(updated, HardwareSignature("Ascend950", 28), kernel_id=kernel.kernel_id)
@@ -75,12 +76,15 @@ def _make_attn_prologue_inputs(device, tokens):
         torch.full((rows, k // 64, 2), 127, dtype=torch.uint8, device=device).view(torch.float8_e8m0fnu)
         for rows, k in ((r, h), (n * d, r), (d, h))
     )
-    norm = tuple(torch.ones(size, dtype=torch.bfloat16, device=device) for size in (r, d))
+    gamma_qr = torch.ones(r, dtype=torch.bfloat16, device=device)
+    # Distinct exact powers of two make the order of the 16 KV scale bytes observable.
+    gamma_kv = torch.exp2(torch.arange(-8, 8, dtype=torch.float32)).repeat_interleave(32)
+    gamma_kv = gamma_kv.to(device=device, dtype=torch.bfloat16)
     sin = torch.ones((tokens, 1, 1, dr), dtype=torch.float32, device=device)
     cos = torch.zeros_like(sin)
     slots = torch.arange(0, 2 * tokens, 2, dtype=torch.int64, device=device)
-    cache = torch.full((1, 2 * tokens, 1, d + d // 16), 0xA4, dtype=torch.uint8, device=device)
-    return (x, descale_x, *weights, *scales, *norm, sin, cos, slots, cache.view(torch.float8_e4m3fn))
+    cache = torch.full((1, 2 * tokens, 1, d + d // 32), 0xA4, dtype=torch.uint8, device=device)
+    return (x, descale_x, *weights, *scales, gamma_qr, gamma_kv, sin, cos, slots, cache.view(torch.float8_e4m3fn))
 
 
 @pytest.mark.real_compile
@@ -160,7 +164,7 @@ def test_attention_prologue_on_nondefault_stream(monkeypatch, npu_device, tokens
         assert prepared._queued_launches is queued
         first = descriptor.runner(*inputs)
         first_q_plus_one = first[0][0, 0, 0] + 1
-        cache = inputs[-1].view(torch.uint8).view(-1, 544)[:2 * tokens]
+        cache = inputs[-1].view(torch.uint8).view(-1, 528)[:2 * tokens]
         first_cache = cache.clone()
         cache.fill_(0xA4)
         q, qr, qr_scale = operator.attn_prologue(*inputs)
@@ -185,8 +189,8 @@ def test_attention_prologue_on_nondefault_stream(monkeypatch, npu_device, tokens
     kv = torch.full((512,), 256, dtype=torch.float32)
     kv[-64::2] = -256
     payload = kv.to(torch.float8_e4m3fn).view(torch.uint8)
-    scale = torch.full((16,), 2 ** -8, dtype=torch.bfloat16).view(torch.uint8)
-    expected_cache = torch.full((2 * tokens, 544), 0xA4, dtype=torch.uint8)
+    scale = torch.arange(111, 127, dtype=torch.uint8)
+    expected_cache = torch.full((2 * tokens, 528), 0xA4, dtype=torch.uint8)
     expected_cache[::2] = torch.cat((payload, scale))
     assert torch.equal(first_cache, cache)
     torch.testing.assert_close(cache.cpu(), expected_cache, rtol=0, atol=0)
@@ -210,22 +214,23 @@ def test_kv_cache_capacity_is_bound_at_launch(monkeypatch, npu_device, tokens, c
     with torch.npu.stream(stream):
         inputs = _make_attn_prologue_inputs(npu_device, tokens)[:-2]
         slots = torch.full((tokens,), -1, dtype=torch.int64, device=npu_device)
-        slots[:7] = torch.tensor([0, 5, 6, 15, 16, 16, 1 << 40], dtype=torch.int64, device=npu_device)
-        backing = torch.full((17, 544), 0xA4, dtype=torch.uint8, device=npu_device)
-        large = backing[:16].view(2, 8, 1, 544).view(torch.float8_e4m3fn)
-        small = backing[:6].view(2, 3, 1, 544).view(torch.float8_e4m3fn)
+        slots[:8] = torch.tensor([0, 1, 5, 6, 15, 16, 16, 1 << 40], dtype=torch.int64, device=npu_device)
+        backing = torch.full((17, 528), 0xA4, dtype=torch.uint8, device=npu_device)
+        large = backing[:16].view(2, 8, 1, 528).view(torch.float8_e4m3fn)
+        small = backing[:6].view(2, 3, 1, 528).view(torch.float8_e4m3fn)
 
         prepared_large = runner.prepare(*inputs, slots, large)
         large_outputs = prepared_large.run()
         expected = backing.clone()
-        assert (expected[[0, 5, 6, 15]] != 0xA4).any(dim=1).all().item()
-        assert (expected[16] == 0xA4).all().item()
+        assert torch.equal(expected[0, 512:].cpu(), torch.arange(111, 127, dtype=torch.uint8))
+        assert torch.equal(expected[[0, 1, 5, 6, 15]], expected[0].expand(5, -1))
+        assert (expected[[2, 3, 4, *range(7, 15), 16]] == 0xA4).all().item()
 
         prepared_small = runner.prepare(*inputs, slots, small)
         assert prepared_small._launches[0][0] is prepared_large._launches[0][0]
         backing.fill_(0xA4)
         assert all(torch.equal(a, b) for a, b in zip(prepared_small.run(), large_outputs, strict=True))
-        assert torch.equal(backing[[0, 5]], expected[[0, 5]])
+        assert torch.equal(backing[:6], expected[:6])
         assert (backing[6:] == 0xA4).all().item()
 
         graph = torch.npu.NPUGraph()
@@ -234,7 +239,7 @@ def test_kv_cache_capacity_is_bound_at_launch(monkeypatch, npu_device, tokens, c
         backing.fill_(0xA4)
         graph.replay()
         stream.synchronize()
-        assert torch.equal(backing[[0, 5]], expected[[0, 5]])
+        assert torch.equal(backing[:6], expected[:6])
         assert (backing[6:] == 0xA4).all().item()
 
         duplicate = slots.clone()
@@ -271,7 +276,7 @@ def test_graph_capture_replay_matches_eager(monkeypatch, npu_device, tokens, cub
             captured = runner(*inputs)
         assert captured is prepared.outputs
 
-        cache = inputs[-1].view(torch.uint8).view(-1, 544)[:2 * tokens]
+        cache = inputs[-1].view(torch.uint8).view(-1, 528)[:2 * tokens]
         inputs[0].view(torch.uint8).fill_(0x20)
         cache.fill_(0xA4)
         expected = runner(*inputs)

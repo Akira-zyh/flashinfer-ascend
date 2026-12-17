@@ -5,8 +5,8 @@
   T 轴                 泛化（1 / 4 / 65 / 256 ...）
   num_heads_q / kv     64 / 1
   head_dim             512
-  ori_kv               FP8 E4M3FN，544B 记录
-  cmp_kv               FP4 E2M1，320B 记录
+  ori_kv               FP8 E4M3FN，528B 记录
+  cmp_kv               FP4 E2M1，288B 记录
   page_size            1 ~ 1024
   layout_q / layout_kv TND / PA_BBND
   mask_mode            3 -> cmp_mask_mode=3（压缩侧 causal）与 ori_mask_mode=3 两种口径都覆盖
@@ -25,11 +25,11 @@ import pytest
 import torch
 
 from flashinfer.runtime import get_global_registry
-from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla_catlass import (
+from flashinfer.catlass_dsl.attention.mixed_quant_sparse_flash_mla import (
     kernels as K,
 )
 
-KERNEL_ID = "catlass_dsl/attention/mixed_quant_sparse_flash_mla_catlass/Ascend950"
+KERNEL_ID = "catlass_dsl/attention/mixed_quant_sparse_flash_mla/Ascend950"
 
 # (name, dtype, T, page, cmp_ratio, mode, ori_mask_mode, cmp_mask_mode)
 CASES = (
@@ -61,12 +61,12 @@ def build_case(device, dtype, T, page, cmp_ratio, mode, ori_mask_mode, cmp_mask_
     batch = 1
 
     q = (torch.randn((T, heads, 512), dtype=torch.float32, device=device) * 0.05).to(dtype)
-    ori_kv = torch.zeros((n_ori_pages, page, 1, 544), dtype=torch.uint8, device=device)
-    r = ori_kv.reshape(-1, 544)
+    ori_kv = torch.zeros((n_ori_pages, page, 1, 528), dtype=torch.uint8, device=device)
+    r = ori_kv.reshape(-1, 528)
     # FP8 E4M3FN: 0x38 = 1.0；每页首行不同，便于验证 payload 生效
     r[:, :512] = 0x38
     r[::page, :512] = 0x30
-    r[:, 512:] = torch.tensor((0x80, 0x3F), dtype=torch.uint8, device=device).repeat(16)
+    r[:, 512:] = torch.full((8, 2), 0x7F, dtype=torch.uint8, device=device).reshape(-1)
     ori_table = torch.arange(n_ori_pages, dtype=torch.int32, device=device).reshape(1, -1).repeat(batch, 1)
 
     cmp_kv = None
@@ -74,13 +74,13 @@ def build_case(device, dtype, T, page, cmp_ratio, mode, ori_mask_mode, cmp_mask_
     cmp_table = None
     used_cmp = None
     if mode == "swa_dsa":
-        cmp_kv = torch.zeros((n_cmp_pages, page, 1, 320), dtype=torch.uint8, device=device)
-        c = cmp_kv.reshape(-1, 320)
+        cmp_kv = torch.zeros((n_cmp_pages, page, 1, 288), dtype=torch.uint8, device=device)
+        c = cmp_kv.reshape(-1, 288)
         # FP4 E2M1 packed pairs：按行循环 4 种编码，使稀疏索引变化对输出敏感
         fp4_vals = torch.tensor((0x00, 0x11, 0x22, 0x33), dtype=torch.uint8, device=device)
         row = torch.arange(c.shape[0], device=device)
         c[:, :256] = fp4_vals[row % 4][:, None]
-        c[:, 256:] = torch.tensor((0x80, 0x3F), dtype=torch.uint8, device=device).repeat(32)
+        c[:, 256:] = torch.full((32,), 0x38, dtype=torch.uint8, device=device)
         cmp_table = torch.arange(n_cmp_pages, dtype=torch.int32, device=device).reshape(1, -1).repeat(batch, 1)
         used_cmp = torch.tensor([cmp_len], dtype=torch.int32, device=device)
         cmp_idx = torch.randint(0, cmp_len, (T, topk), dtype=torch.int32, device=device)
@@ -133,7 +133,7 @@ def test_key_scenario(name, dtype, T, page, cmp_ratio, mode, ori_mask_mode,
     base = out.clone()
     # 改全部记录行的 E4M3 编码（1.0 -> 2.0）：SWA 窗口只看末尾 128 行、
     # mask3 只看 causal 前缀，改首行可能落在不可见区域，故改全量。
-    args[1].reshape(-1, 544)[:, :512].fill_(0x40)
+    args[1].reshape(-1, 528)[:, :512].fill_(0x40)
     out2 = runner(*args, **options)
     torch.npu.synchronize()
     assert not torch.equal(out2, base), "ori_kv payload 变化未反映到输出"

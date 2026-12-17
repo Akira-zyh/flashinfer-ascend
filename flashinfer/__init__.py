@@ -9,7 +9,10 @@ from .version import __version__
 from .activation import silu_and_mul, gelu_and_mul, gelu_tanh_and_mul
 from .attention import BatchAttention
 from .attention.catlass_prefill import single_prefill_with_kv_cache_catlass
-from .attention.catlass_mqsfm import mixed_quant_sparse_flash_mla_catlass
+from .attention.catlass_mqsfm import (
+    mixed_quant_sparse_flash_mla,
+    mixed_quant_sparse_flash_mla_catlass,
+)
 from .decode import (
     BatchDecodeWithPagedKVCacheWrapper,
     CUDAGraphBatchDecodeWithPagedKVCacheWrapper,
@@ -81,6 +84,7 @@ __all__ = [
     # 对外 API（对标 flashinfer）
     "single_prefill_with_kv_cache",
     "single_prefill_with_kv_cache_catlass",
+    "mixed_quant_sparse_flash_mla",
     "mixed_quant_sparse_flash_mla_catlass",
     "single_prefill_with_kv_cache_with_jit_module",
     "single_decode_with_kv_cache_with_jit_module",

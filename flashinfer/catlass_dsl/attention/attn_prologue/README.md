@@ -77,7 +77,7 @@ q = partial_rope(reshape(q_bf16, [T, N, D]), rope_sin, rope_cos)
 
 kv_bf16 = cast_bf16(rms_norm(kv, norm_weight_kv, norm_eps))
 kv_rotated = partial_rope(kv_bf16, rope_sin, rope_cos)
-kv_rows = pack_e4m3fn_with_bf16_scales(kv_rotated, group_size=32)
+kv_rows = pack_e4m3fn_with_e8m0_scales(kv_rotated, group_size=32)
 for token in range(T):
     slot = cache_index[token]
     if 0 <= slot < P * B:
@@ -86,7 +86,7 @@ for token in range(T):
 return q, qr, descale_qr
 ```
 
-每个 KV cache 槽位先存 `D` 字节 E4M3FN 数据，再存 `D/32` 个小端 BF16 scale。`D=512` 时每个槽位占 544 字节。未命中的槽位保持原值。
+每个 KV cache 槽位先存 `D` 字节 E4M3FN 数据，再按通道组顺序存 `D/32` 个单字节 E8M0 scale。第 `g` 个 scale 对应通道 `[32g, 32(g+1))`。`D=512` 时每个槽位占 528 字节。未命中的槽位保持原值。
 
 ## 参数说明
 
@@ -107,7 +107,7 @@ return q, qr, descale_qr
 | `rope_sin` | `[T,1,1,Dr]` | FP32 | ND | 尾部 RoPE 的 sin 表 |
 | `rope_cos` | `[T,1,1,Dr]` | FP32 | ND | 尾部 RoPE 的 cos 表 |
 | `cache_index` | `[T]` | INT64 | ND | 扁平槽位号 |
-| `kv_cache` | `[P,B,1,D+D/16]` | E4M3FN | ND | 以字节形式原地写入的分页 KV cache |
+| `kv_cache` | `[P,B,1,D+D/32]` | E4M3FN | ND | 以字节形式原地写入的分页 KV cache，尾部保存 E8M0 scale 的原始字节 |
 
 ### 输出
 

@@ -1,17 +1,17 @@
-"""Backend-independent declaration for ascendc.mixed_quant_sparse_flash_mla_catlass.
+"""Backend-independent declaration for ascendc.mixed_quant_sparse_flash_mla.
 
 The operator consumes paged quantized KV records. The original (windowed) branch
-accepts the 544-byte FP8 group32 records of the deployed models; the compressed
-branch accepts 320-byte FP4 group16 records and may be omitted, which selects the
-SWA / ORI_SPARSE routes. Both block tables address token pages of any size. The
-sparse indices select the top-k compressed tokens per query row. Sinks are
+accepts the 528-byte FP8 group32 records of the deployed models; the compressed
+branch accepts 288-byte FP4 group16 records and may be omitted, which selects
+SWA. With compressed KV, ``cmp_sparse_indices`` is required and selects CSA.
+Both block tables address token pages of any size. Sinks are
 optional FP32 per head. Queries are TND or BSND with 1..128 heads and an
 arbitrary token count, which covers Prefill, Decode and Draft.
 """
 
 from flashinfer.operators.definition import OperatorDefinition
 
-OP = "ascendc.mixed_quant_sparse_flash_mla_catlass"
+OP = "ascendc.mixed_quant_sparse_flash_mla"
 
 TENSOR_SHAPES = (
     ("Tokens", "Heads", "D"),
@@ -21,16 +21,16 @@ TENSOR_SHAPES = (
 
 MASK_MODES = (0, 3, 4)
 QUANT_MODES = (1,)
-ORI_RECORD_BYTES = (544,)
-CMP_RECORD_BYTES = (320,)
+ORI_RECORD_BYTES = (528,)
+CMP_RECORD_BYTES = (288,)
 MAX_HEADS = 128
 
 OPERATOR = OperatorDefinition(
-    name="mixed_quant_sparse_flash_mla_catlass",
+    name="mixed_quant_sparse_flash_mla",
     domain="attention",
     op=OP,
     public_entry=(
-        "flashinfer.attention.catlass_mqsfm:mixed_quant_sparse_flash_mla_catlass"
+        "flashinfer.attention.catlass_mqsfm:mixed_quant_sparse_flash_mla"
     ),
     tensor_shapes=TENSOR_SHAPES,
     torch_declarations=lambda: torch_declarations(),
@@ -44,7 +44,7 @@ def _dtype(tensor):
 def _contract(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
               ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
               cu_seqlens_cmp_kv, seqused_q, seqused_ori_kv, seqused_cmp_kv,
-              cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks, metadata,
+              cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks,
               quantization, attributes):
     """Validate the public contract before any output allocation."""
     if len(q.shape) not in (3, 4) or int(q.shape[-1]) != 512:
@@ -54,6 +54,12 @@ def _contract(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
         return "mixed-quant sparse MLA requires 1..%d query heads" % MAX_HEADS
     if _dtype(q) not in ("bfloat16", "float16"):
         return "mixed-quant sparse MLA requires bfloat16 or float16 queries"
+    if ori_sparse_indices is not None:
+        return "ori_sparse_indices is not supported (only SWA and CSA are exposed)"
+    if ori_topk_length is not None:
+        return "ori_topk_length is not supported (only SWA and CSA are exposed)"
+    if cmp_kv is not None and cmp_sparse_indices is None:
+        return "cmp_kv requires cmp_sparse_indices (HCA route is not supported)"
     if attributes["layout_q"] not in ("TND", "BSND"):
         return "mixed-quant sparse MLA requires TND or BSND queries"
     if attributes["layout_kv"] not in ("TND", "BSND", "PA_BBND"):
@@ -69,8 +75,8 @@ def _contract(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
         or int(ori_kv.shape[-1]) not in ORI_RECORD_BYTES
     ):
         if kv_ndim == 3:
-            return "TND original KV requires 544-byte records [rows, 1, 544]"
-        return "original KV requires paged 544-byte records [pages, page, 1, 544]"
+            return "TND original KV requires 528-byte records [rows, 1, 528]"
+        return "original KV requires paged 528-byte records [pages, page, 1, 528]"
     if _dtype(ori_kv) != "uint8" or int(ori_kv.shape[1]) < 1:
         return "original KV requires uint8 records on token pages"
     if cmp_kv is not None:
@@ -80,8 +86,8 @@ def _contract(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
             or int(cmp_kv.shape[-1]) not in CMP_RECORD_BYTES
         ):
             if kv_ndim == 3:
-                return "TND compressed KV requires 320-byte records [rows, 1, 320]"
-            return "compressed KV requires paged 320-byte records [pages, page, 1, 320]"
+                return "TND compressed KV requires 288-byte records [rows, 1, 288]"
+            return "compressed KV requires paged 288-byte records [pages, page, 1, 288]"
         if _dtype(cmp_kv) != "uint8" or int(cmp_kv.shape[1]) < 1:
             return "compressed KV requires uint8 records on token pages"
     else:
@@ -130,9 +136,6 @@ def _contract(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
     if sinks is not None:
         if _dtype(sinks) != "float32" or tuple(sinks.shape) != (heads,):
             return "sinks require float32 [%d]" % heads
-    if metadata is not None:
-        if _dtype(metadata) != "int32" or len(metadata.shape) != 1:
-            return "metadata requires int32 [N]"
     if attributes["layout_kv"] == "PA_BBND":
         if ori_block_table is None:
             return "paged KV requires an original block table"
@@ -176,8 +179,8 @@ def _contract(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
             return name + " requires int32 [%d] metadata" % length
     if quantization["quant_mode"] not in QUANT_MODES:
         return "mixed-quant sparse MLA implements quant_mode=1"
-    if int(quantization["cmp_ratio"]) < 1:
-        return "cmp_ratio must be positive"
+    if int(quantization["cmp_ratio"]) not in (1, 2):
+        return "cmp_ratio must be 1 or 2"
     if (
         attributes["ori_mask_mode"] not in MASK_MODES
         or attributes["cmp_mask_mode"] not in (0, 3)
@@ -223,77 +226,81 @@ def _flatten_query_indices(indices, total_rows):
 def _arguments(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
                ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
                cu_seqlens_cmp_kv, seqused_q, seqused_ori_kv, seqused_cmp_kv,
-               cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks, metadata):
+               cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks):
     return (
         q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
         ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
         cu_seqlens_cmp_kv, seqused_q, seqused_ori_kv, seqused_cmp_kv,
-        cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks, metadata,
+        cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks,
     )
 
 
-def metadata_reason(q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
+def metadata_reason(q, ori_kv, cmp_kv, cmp_sparse_indices,
                     ori_block_table, cmp_block_table, cu_seqlens_q,
                     cu_seqlens_ori_kv, cu_seqlens_cmp_kv, seqused_q,
                     seqused_ori_kv, seqused_cmp_kv, cmp_residual_kv,
-                    ori_topk_length, cmp_topk_length, sinks, metadata,
-                    *, quant_mode=1, cmp_ratio=1, ori_mask_mode=0,
+                    cmp_topk_length, sinks,
+                    *, cmp_ratio=1, ori_mask_mode=0,
                     cmp_mask_mode=0, ori_win_left=-1, ori_win_right=-1,
                     layout_q="TND", layout_kv="PA_BBND", softmax_scale=None,
-                    rope_head_dim=64, topk_value_mode=1, backend="auto",
-                    kernel_id=None):
+                    backend="auto", kernel_id=None):
     """Public metadata-only contract used by the facade and the fake kernel."""
     return _contract(
-        q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
+        q, ori_kv, cmp_kv, _FIXED_ORI_SPARSE_INDICES, cmp_sparse_indices,
         ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
         cu_seqlens_cmp_kv, seqused_q, seqused_ori_kv, seqused_cmp_kv,
-        cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks, metadata,
-        dict(quant_mode=int(quant_mode), cmp_ratio=int(cmp_ratio)),
+        cmp_residual_kv, _FIXED_ORI_TOPK_LENGTH, cmp_topk_length, sinks,
+        dict(quant_mode=_FIXED_QUANT_MODE, cmp_ratio=int(cmp_ratio)),
         dict(ori_mask_mode=int(ori_mask_mode), cmp_mask_mode=int(cmp_mask_mode),
              ori_win_left=int(ori_win_left), ori_win_right=int(ori_win_right),
              layout_q=str(layout_q), layout_kv=str(layout_kv),
              softmax_scale=None if softmax_scale is None else float(softmax_scale),
-             rope_head_dim=int(rope_head_dim),
-             topk_value_mode=int(topk_value_mode)),
+             rope_head_dim=_FIXED_ROPE_HEAD_DIM,
+             topk_value_mode=_FIXED_TOPK_VALUE_MODE),
     )
 
 
-def _mqsfm(q, ori_kv, cmp_kv=None, ori_sparse_indices=None, cmp_sparse_indices=None,
+def _mqsfm(q, ori_kv, cmp_kv=None, cmp_sparse_indices=None,
            ori_block_table=None, cmp_block_table=None, cu_seqlens_q=None,
            cu_seqlens_ori_kv=None, cu_seqlens_cmp_kv=None, seqused_q=None,
            seqused_ori_kv=None, seqused_cmp_kv=None, cmp_residual_kv=None,
-           ori_topk_length=None, cmp_topk_length=None, sinks=None, metadata=None,
-           *, quant_mode=1, cmp_ratio=1, ori_mask_mode=0, cmp_mask_mode=0,
+           cmp_topk_length=None, sinks=None,
+           *, cmp_ratio=1, ori_mask_mode=0, cmp_mask_mode=0,
            ori_win_left=-1, ori_win_right=-1, layout_q="TND",
-           layout_kv="PA_BBND", softmax_scale=None, rope_head_dim=64,
-           topk_value_mode=1, backend="auto", kernel_id=None):
-    """PrivateUse1 implementation; the public call enters through Torch schemas."""
+           layout_kv="PA_BBND", softmax_scale=None,
+           return_softmax_lse=False, backend="auto", kernel_id=None):
+    """PrivateUse1 implementation; the public call enters through Torch schemas.
+
+    Only SWA + CSA are exposed. Constant / internal-only inputs (quant_mode,
+    rope_head_dim, topk_value_mode, original-KV sparse index/length, metadata)
+    are injected with fixed values when calling the runner.
+    """
     from flashinfer.runtime import build_signature, current_hardware, dispatch
     from flashinfer.runtime.runner import resolve_operator_runner, run_selected
 
     attributes = dict(
-        quant_mode=int(quant_mode), cmp_ratio=int(cmp_ratio),
+        quant_mode=_FIXED_QUANT_MODE, cmp_ratio=int(cmp_ratio),
         ori_mask_mode=int(ori_mask_mode), cmp_mask_mode=int(cmp_mask_mode),
         ori_win_left=int(ori_win_left), ori_win_right=int(ori_win_right),
         layout_q=str(layout_q), layout_kv=str(layout_kv),
         softmax_scale=None if softmax_scale is None else float(softmax_scale),
-        rope_head_dim=int(rope_head_dim),
-        topk_value_mode=int(topk_value_mode),
+        rope_head_dim=_FIXED_ROPE_HEAD_DIM,
+        topk_value_mode=_FIXED_TOPK_VALUE_MODE,
     )
     total_rows = _query_rows(q, attributes["layout_q"])
-    ori_sparse_indices = _flatten_query_indices(ori_sparse_indices, total_rows)
+    ori_sparse_indices = _flatten_query_indices(_FIXED_ORI_SPARSE_INDICES, total_rows)
     cmp_sparse_indices = _flatten_query_indices(cmp_sparse_indices, total_rows)
     tensors = _arguments(
         q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
         ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
         cu_seqlens_cmp_kv, seqused_q, seqused_ori_kv, seqused_cmp_kv,
-        cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks, metadata,
+        cmp_residual_kv, _FIXED_ORI_TOPK_LENGTH, cmp_topk_length, sinks,
     )
     contract = _contract(
         q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
         ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
         cu_seqlens_cmp_kv, seqused_q, seqused_ori_kv, seqused_cmp_kv,
-        cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks, metadata,
+        cmp_residual_kv, _FIXED_ORI_TOPK_LENGTH, cmp_topk_length, sinks,
         dict(quant_mode=attributes["quant_mode"],
              cmp_ratio=attributes["cmp_ratio"]),
         attributes,
@@ -308,62 +315,81 @@ def _mqsfm(q, ori_kv, cmp_kv=None, ori_sparse_indices=None, cmp_sparse_indices=N
         backend=None if backend in (None, "auto") else backend,
         kernel_id=kernel_id, select=dispatch, fallback=run_selected,
     )
-    return runner(
+    result = runner(
         q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
         ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
         cu_seqlens_cmp_kv, seqused_q, seqused_ori_kv, seqused_cmp_kv,
-        cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks, metadata,
+        cmp_residual_kv, _FIXED_ORI_TOPK_LENGTH, cmp_topk_length, sinks,
         **attributes,
+        return_softmax_lse=return_softmax_lse,
     )
+    # torch schema 静态返回 (Tensor, Tensor?)：lse 仅在请求时有效。
+    if return_softmax_lse:
+        return result[0], result[1]
+    return result, None
 
 
-def _mqsfm_meta(q, ori_kv, cmp_kv=None, ori_sparse_indices=None,
+def _mqsfm_meta(q, ori_kv, cmp_kv=None,
                 cmp_sparse_indices=None, ori_block_table=None,
                 cmp_block_table=None, cu_seqlens_q=None, cu_seqlens_ori_kv=None,
                 cu_seqlens_cmp_kv=None, seqused_q=None, seqused_ori_kv=None,
-                seqused_cmp_kv=None, cmp_residual_kv=None, ori_topk_length=None,
-                cmp_topk_length=None, sinks=None, metadata=None, *, quant_mode=1,
+                seqused_cmp_kv=None, cmp_residual_kv=None,
+                cmp_topk_length=None, sinks=None, *,
                 cmp_ratio=1, ori_mask_mode=0, cmp_mask_mode=0, ori_win_left=-1,
                 ori_win_right=-1, layout_q="TND", layout_kv="PA_BBND",
-                softmax_scale=None, rope_head_dim=64, topk_value_mode=1,
-                backend="auto", kernel_id=None):
+                softmax_scale=None,
+                return_softmax_lse=False, backend="auto", kernel_id=None):
     """Allocate the query-shaped output from metadata only."""
     import torch
 
     total_rows = _query_rows(q, layout_q)
-    ori_sparse_indices = _flatten_query_indices(ori_sparse_indices, total_rows)
     cmp_sparse_indices = _flatten_query_indices(cmp_sparse_indices, total_rows)
     reason = metadata_reason(
-        q, ori_kv, cmp_kv, ori_sparse_indices, cmp_sparse_indices,
+        q, ori_kv, cmp_kv, cmp_sparse_indices,
         ori_block_table, cmp_block_table, cu_seqlens_q, cu_seqlens_ori_kv,
         cu_seqlens_cmp_kv, seqused_q, seqused_ori_kv, seqused_cmp_kv,
-        cmp_residual_kv, ori_topk_length, cmp_topk_length, sinks, metadata,
-        quant_mode=quant_mode, cmp_ratio=cmp_ratio, ori_mask_mode=ori_mask_mode,
+        cmp_residual_kv, cmp_topk_length, sinks,
+        cmp_ratio=cmp_ratio, ori_mask_mode=ori_mask_mode,
         cmp_mask_mode=cmp_mask_mode, ori_win_left=ori_win_left,
         ori_win_right=ori_win_right, layout_q=layout_q, layout_kv=layout_kv,
-        softmax_scale=softmax_scale, rope_head_dim=rope_head_dim,
-        topk_value_mode=topk_value_mode, backend=backend, kernel_id=kernel_id,
+        softmax_scale=softmax_scale, backend=backend, kernel_id=kernel_id,
     )
     if reason != "supported":
         raise ValueError(reason)
-    return torch.empty_like(q)
+    # torch schema 返回 (Tensor, Tensor?)：lse 仅在 return_softmax_lse 时分配。
+    # TND q=[T,N1,512] -> (T,N1)；BSND q=[B,S1,N1,512] -> (B*S1,N1)。
+    heads = int(q.shape[1] if len(q.shape) == 3 else q.shape[2])
+    lse = None
+    if return_softmax_lse:
+        lse = torch.empty((total_rows, heads), dtype=torch.float32, device=q.device)
+    return torch.empty_like(q), lse
 
 
 _SCHEMA = (
     "(Tensor q, Tensor ori_kv, Tensor? cmp_kv=None, "
-    "Tensor? ori_sparse_indices=None, Tensor? cmp_sparse_indices=None, "
+    "Tensor? cmp_sparse_indices=None, "
     "Tensor? ori_block_table=None, Tensor? cmp_block_table=None, "
     "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, "
     "Tensor? cu_seqlens_cmp_kv=None, Tensor? seqused_q=None, "
     "Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, "
-    "Tensor? cmp_residual_kv=None, Tensor? ori_topk_length=None, "
-    "Tensor? cmp_topk_length=None, Tensor? sinks=None, Tensor? metadata=None, "
-    "*, int quant_mode=1, int cmp_ratio=1, int ori_mask_mode=0, "
+    "Tensor? cmp_residual_kv=None, "
+    "Tensor? cmp_topk_length=None, Tensor? sinks=None, "
+    "*, int cmp_ratio=1, int ori_mask_mode=0, "
     "int cmp_mask_mode=0, int ori_win_left=-1, int ori_win_right=-1, "
     'str layout_q="TND", str layout_kv="PA_BBND", float? softmax_scale=None, '
-    "int rope_head_dim=64, int topk_value_mode=1, "
-    'str? backend="auto", str? kernel_id=None) -> Tensor'
+    "bool return_softmax_lse=False, "
+    'str? backend="auto", str? kernel_id=None) -> (Tensor, Tensor?)'
 )
+
+# Constant inputs that used to be part of the public schema but are now
+# injected internally. Only SWA + CSA are exposed; OS/OCS routes (which need
+# the original-KV sparse index/length pair) are not reachable from this API.
+_FIXED_QUANT_MODE = 1
+_FIXED_ROPE_HEAD_DIM = 64
+_FIXED_TOPK_VALUE_MODE = 1
+_FIXED_ORI_SPARSE_INDICES = None
+_FIXED_ORI_TOPK_LENGTH = None
+_FIXED_METADATA = None
 
 
 def torch_declarations():
@@ -371,7 +397,7 @@ def torch_declarations():
 
     return (
         AscendCOp(
-            "flashinfer::mixed_quant_sparse_flash_mla_catlass",
+            "flashinfer::mixed_quant_sparse_flash_mla",
             _SCHEMA,
             _mqsfm,
             _mqsfm_meta,

@@ -421,9 +421,9 @@ def _finish_first_vector_range(
             if nonnegative and below_capacity:
                 source = _ub_row(src_ptr, 512)
                 weights = _ub_row(gamma_ptr, 512)
-                cache_row = _ub_row(cb_ptr, 544)
+                cache_row = _ub_row(cb_ptr, KV_CACHE_ROW_BYTES)
                 scratch = _ub_row(scale_words_ptr, 8)
-                scales = _ub_row(tla.recast_ptr(cb_ptr + 512, dtype=tla.UInt16), 16)
+                scales = _ub_row(tla.recast_ptr(cb_ptr + 512, dtype=tla.UInt16), 8)
 
                 loading.lock(pipe=tla.pipes.MTE2)
                 tla.copy(source, _dense_gm_row(projections, row, 1280, 512))
@@ -445,15 +445,14 @@ def _finish_first_vector_range(
                                 tla.Float32, tla.params.CastParams()
                             )
                         lo, hi = _quantize_chunk(values, _row_window(cache_row, 0, offset, 64))
-                        word = tla.bitwise_or(tla.shift_left(lo, 7), tla.shift_left(hi, 23))
+                        word = tla.bitwise_or(lo, tla.shift_left(hi, 8))
                         _put_word(scratch, chunk, word)
-                    tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
-                    scales.store(scratch.load().bitcast(tla.UInt16))
+                    _pack_mx_words(scratch, scales)
                 writing.unlock(pipe=tla.pipes.VECTOR)
                 loading.unlock(pipe=tla.pipes.VECTOR)
 
                 writing.lock(pipe=tla.pipes.MTE3)
-                out = _ub_row(cache.ptr + slot * tla.Int64(544), 544)
+                out = _ub_row(cache.ptr + slot * tla.Int64(KV_CACHE_ROW_BYTES), KV_CACHE_ROW_BYTES)
                 tla.copy(out, cache_row)
                 writing.unlock(pipe=tla.pipes.MTE3)
 
@@ -1547,9 +1546,9 @@ def _finish_dt_kv(
         if nonnegative and below_capacity:
             source = _ub_row(src_ptr, 512)
             weights = _ub_row(gamma_ptr, 512)
-            cache_row = _ub_row(cb_ptr, 544)
+            cache_row = _ub_row(cb_ptr, KV_CACHE_ROW_BYTES)
             scratch = _ub_row(scale_words_ptr, 8)
-            scales = _ub_row(tla.recast_ptr(cb_ptr + 512, dtype=tla.UInt16), 16)
+            scales = _ub_row(tla.recast_ptr(cb_ptr + 512, dtype=tla.UInt16), 8)
             loading.lock(pipe=tla.pipes.MTE2)
             tla.copy(source, _dense_gm_row(projections, row, 1280, 512))
             tla.copy(weights, _ub_row(gamma_kv.ptr, 512))
@@ -1566,14 +1565,13 @@ def _finish_dt_kv(
                     if chunk == 7:
                         values = _as_bf16(_rope(values, sine.load(), cosine.load())).to(tla.Float32, tla.params.CastParams())
                     lo, hi = _quantize_chunk(values, _row_window(cache_row, 0, offset, 64))
-                    word = tla.bitwise_or(tla.shift_left(lo, 7), tla.shift_left(hi, 23))
+                    word = tla.bitwise_or(lo, tla.shift_left(hi, 8))
                     _put_word(scratch, chunk, word)
-                tla.local_mem_bar(tla.params.MemType.VEC_STORE, tla.params.MemType.VEC_LOAD)
-                scales.store(scratch.load().bitcast(tla.UInt16))
+                _pack_mx_words(scratch, scales)
             writing.unlock(pipe=tla.pipes.VECTOR)
             loading.unlock(pipe=tla.pipes.VECTOR)
             writing.lock(pipe=tla.pipes.MTE3)
-            out = _ub_row(cache.ptr + slot * tla.Int64(544), 544)
+            out = _ub_row(cache.ptr + slot * tla.Int64(KV_CACHE_ROW_BYTES), KV_CACHE_ROW_BYTES)
             tla.copy(out, cache_row)
             writing.unlock(pipe=tla.pipes.MTE3)
 
@@ -2681,7 +2679,7 @@ def _model_inputs(x, descale_x, wqa, wqb, wkv, sa, sb, skv, gamma_qr, gamma_kv, 
             raise TypeError(f"{name} must be a {dtype} tensor")
         valid_shape = valid_kv_cache_shape(tensor.shape) if shape is None else tuple(tensor.shape) == shape
         if not valid_shape or tensor.device != x.device:
-            expected = "[P,B,1,544] with P and B positive" if shape is None else shape
+            expected = f"[P,B,1,{KV_CACHE_ROW_BYTES}] with P and B positive" if shape is None else shape
             raise ValueError(f"{name} must have shape {expected} on {x.device}")
         if not tensor.is_contiguous() or tensor.storage_offset() or torch_npu.get_npu_format(tensor) not in (0, 2):
             raise ValueError(f"{name} must use contiguous ND storage at offset 0")

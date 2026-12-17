@@ -1,6 +1,6 @@
 """Ascend950 mixed-quantized sparse MLA using the CATLASS JIT compiler."""
 
-from flashinfer.operators.attention.mixed_quant_sparse_flash_mla_catlass.operator import (
+from flashinfer.operators.attention.mixed_quant_sparse_flash_mla.operator import (
     OPERATOR,
 )
 from flashinfer.operators.author_api import (
@@ -14,7 +14,7 @@ from flashinfer.runtime.schema import GraphReplaySpec, ShapeRange
 from .runner import CatlassMixedQuantSparseFlashMlaRunner
 
 
-_KERNEL_ID = "catlass_dsl/attention/mixed_quant_sparse_flash_mla_catlass/Ascend950"
+_KERNEL_ID = "catlass_dsl/attention/mixed_quant_sparse_flash_mla/Ascend950"
 _GRAPH_REPLAY = GraphReplaySpec(
     validated_kernel_id=_KERNEL_ID,
     validation_tests=(
@@ -27,8 +27,8 @@ _GRAPH_REPLAY = GraphReplaySpec(
     strategy="none",
     tensor_metadata=(
         ("q", (32, 64, 512), ("bfloat16", "float16")),
-        ("ori_kv", (16, 128, 1, 544), ("uint8",)),
-        ("cmp_kv", (8, 128, 1, 320), ("uint8",)),
+        ("ori_kv", (16, 128, 1, 528), ("uint8",)),
+        ("cmp_kv", (8, 128, 1, 288), ("uint8",)),
         ("cmp_sparse_indices", (32, 512), ("int32",)),
         ("ori_block_table", (8, 64), ("int32",)),
         ("cmp_block_table", (8, 32), ("int32",)),

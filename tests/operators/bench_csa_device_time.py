@@ -1,7 +1,7 @@
 """CSA 目标 case 的 device 耗时统计（profiling 采集口径，可独立运行）。
 
 目标 case：128k KV、window=128、topk=512、cmp_ratio=2、page=128、heads=64、
-TND q + PA_BBND KV、带 sinks、T=256、bf16、544B/320B 记录、SWA+DSA 口径。
+TND q + PA_BBND KV、带 sinks、T=256、bf16、528B/288B 记录、SWA+DSA 口径。
 
 用法：
     python tests/operators/bench_csa_device_time.py [--steps 20] [--mode both]
@@ -33,7 +33,7 @@ from torch_npu.profiler.experimental_config import _ExperimentalConfig as EC
 
 from flashinfer.runtime import get_global_registry
 
-KERNEL_ID = "catlass_dsl/attention/mixed_quant_sparse_flash_mla_catlass/Ascend950"
+KERNEL_ID = "catlass_dsl/attention/mixed_quant_sparse_flash_mla/Ascend950"
 RESULT = os.path.join(os.path.dirname(__file__), "results", "csa_target_device_time.json")
 
 
@@ -46,18 +46,18 @@ def build_target(device, T=256):
     n_ori_pages, n_cmp_pages = kv_len // page, cmp_len // page
 
     q = (torch.randn((T, heads, D), dtype=torch.float32, device=device) * 0.05).to(torch.bfloat16)
-    ori_kv = torch.zeros((n_ori_pages, page, 1, 544), dtype=torch.uint8, device=device)
-    r = ori_kv.reshape(-1, 544)
+    ori_kv = torch.zeros((n_ori_pages, page, 1, 528), dtype=torch.uint8, device=device)
+    r = ori_kv.reshape(-1, 528)
     r[:, :512] = 0x38
     r[::page, :512] = 0x30
-    r[:, 512:] = torch.tensor((0x80, 0x3F), dtype=torch.uint8, device=device).repeat(16)
-    cmp_kv = torch.zeros((n_cmp_pages, page, 1, 320), dtype=torch.uint8, device=device)
-    c = cmp_kv.reshape(-1, 320)
+    r[:, 512:] = torch.full((8, 2), 0x7F, dtype=torch.uint8, device=device).reshape(-1)
+    cmp_kv = torch.zeros((n_cmp_pages, page, 1, 288), dtype=torch.uint8, device=device)
+    c = cmp_kv.reshape(-1, 288)
     # 按行变化的 FP4 E2M1 编码，保证稀疏索引变化能被观察到（正确性哨兵）
     fp4_vals = torch.tensor((0x00, 0x11, 0x22, 0x33), dtype=torch.uint8, device=device)
     row = torch.arange(c.shape[0], device=device)
     c[:, :256] = fp4_vals[row % 4][:, None]
-    c[:, 256:] = torch.tensor((0x80, 0x3F), dtype=torch.uint8, device=device).repeat(32)
+    c[:, 256:] = torch.full((32,), 0x38, dtype=torch.uint8, device=device)
     cmp_idx = torch.randint(0, cmp_len, (T, topk), dtype=torch.int32, device=device)
     ori_table = torch.arange(n_ori_pages, dtype=torch.int32, device=device).reshape(batch, -1)
     cmp_table = torch.arange(n_cmp_pages, dtype=torch.int32, device=device).reshape(batch, -1)
@@ -79,7 +79,7 @@ def build_target(device, T=256):
     )
     spec = dict(
         T=T, query_dtype="bfloat16", heads_q=heads, heads_kv=1, head_dim=D,
-        ori_kv_dtype="FP8 E4M3FN (544B record)", cmp_kv_dtype="FP4 E2M1 (320B record)",
+        ori_kv_dtype="FP8 E4M3FN (528B record)", cmp_kv_dtype="FP4 E2M1 (288B record)",
         kv_len=kv_len, cmp_len=cmp_len, page_size=page, window=window, topk=topk,
         cmp_ratio=cmp_ratio, layout_q="TND", layout_kv="PA_BBND",
         sinks=True, mask=dict(ori_mask_mode=4, ori_win_left=window - 1,
@@ -216,7 +216,7 @@ def main():
 
         # 正确性哨兵：payload 与稀疏索引变化必须反映到输出，避免采到空跑/固化结果
         base = out.clone()
-        args[1].reshape(-1, 544)[:, :512].fill_(0x40)
+        args[1].reshape(-1, 528)[:, :512].fill_(0x40)
         out_payload = runner(*args, **options)
         torch.npu.synchronize()
         payload_changed = not torch.equal(out_payload, base)

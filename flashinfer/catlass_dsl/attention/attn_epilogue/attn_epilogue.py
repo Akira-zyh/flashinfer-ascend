@@ -1596,7 +1596,8 @@ def _project_out(acc, out, a, sa, w, s, bufs, flags, ready, complete, first, r, 
                  seeded: tla.Constexpr[int], wait_for_rows: tla.Constexpr[bool] = False,
                  cached_scales=False, retain_weights: tla.Constexpr[bool] = False,
                  fill_retained: tla.Constexpr[bool] = False,
-                 packed_a: tla.Constexpr[bool] = False, acc_free=None):
+                 packed_a: tla.Constexpr[bool] = False, acc_free=None,
+                 preload_all: tla.Constexpr[bool] = False):
     result = _tile(acc, m, n, tla.arch.L0Clayout)
     if tla.const_expr(retain_weights):
         used = _l1_bytes(m, n, k, panel, resident_scales, resident_a, l1_slots)

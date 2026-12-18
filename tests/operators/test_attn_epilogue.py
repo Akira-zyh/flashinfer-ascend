@@ -45,6 +45,33 @@ def test_attn_epilogue_catalog(monkeypatch):
         descriptor.runner(*((None,) * 7))
 
 
+def test_attn_epilogue_runner_has_no_prepare_step(monkeypatch):
+    """Graph capture calls run() directly: the runner exposes no prepare plan."""
+    import contextlib
+
+    from flashinfer.catlass_dsl.attention.attn_epilogue import runner as runner_module
+
+    monkeypatch.setenv("FLASHINFER_NPU_JIT_DISABLE", "0")
+    calls = []
+
+    def fake_run(*args):
+        calls.append(args)
+        return "out"
+
+    class _Input:
+        device = type("_Device", (), {"type": "npu"})()
+
+    monkeypatch.setattr(runner_module, "_load_run", lambda: fake_run)
+    monkeypatch.setattr(
+        runner_module, "_device_scope", lambda _x: contextlib.nullcontext()
+    )
+    runner = get_global_registry().get(KERNEL.kernel_id).runner
+    assert not hasattr(runner, "prepare")
+    args = tuple(_Input() for _ in range(7))
+    assert runner(*args) == "out"
+    assert calls == [args]
+
+
 def _make_inputs(device, t, ng):
     import torch
 
@@ -141,8 +168,10 @@ def test_graph_capture_replay_matches_eager(monkeypatch):
     args[1].view(torch.uint8).fill_(0x20)
     args[2].view(torch.uint8).fill_(0x20)
 
-    prepared = descriptor.runner.prepare(*args)
-    assert all(left is right for left, right in zip(prepared.inputs, args))
+    # Only a warm-up call populates the artifact cache; no prepare step.
+    warm = descriptor.runner(*args)
+    torch.npu.synchronize()
+    assert warm.shape == (96, 5120)
     graph = torch.npu.NPUGraph()
     capture_stream = torch.npu.Stream(device=device)
     with torch.npu.graph(
@@ -150,7 +179,6 @@ def test_graph_capture_replay_matches_eager(monkeypatch):
     ):
         captured = descriptor.runner(*args)
     torch.npu.synchronize()
-    assert captured is prepared.output
     assert torch.count_nonzero(captured).item() == 0
 
     ramp = torch.linspace(

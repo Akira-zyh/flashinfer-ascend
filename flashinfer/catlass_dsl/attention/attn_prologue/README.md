@@ -32,26 +32,25 @@ q, qr, descale_qr = attn_prologue(
 
 ### 图模式
 
-在 capture stream 上准备输入并绑定发射参数。调用方持有 plan 和输入，直到图使用完毕。以下用法在 950DT 的 TorchNPU 2.10.0.post7 环境中使用 `TASK_QUEUE_ENABLE=0` 验证。
+在非默认 capture stream 上直接调用 `attn_prologue(...)` 或注册入口 `descriptor.runner(...)` 进行捕获和重放，无需预先 prepare。以下用法在 950DT 的 TorchNPU 2.10.0.post7 环境中使用 `TASK_QUEUE_ENABLE=0` 和 `TASK_QUEUE_ENABLE=1` 验证（支持 `auto_dispatch_capture=False` 和 `auto_dispatch_capture=True`）。
 
 ```python
 import torch
 import torch_npu
-from flashinfer.catlass_dsl.attention.attn_prologue.attn_prologue import prepare_attn_prologue
+from flashinfer.catlass_dsl.attention.attn_prologue.attn_prologue import attn_prologue
 
 stream = torch.npu.Stream(device=x.device)
 with torch.npu.stream(stream):
-    plan = prepare_attn_prologue(
-        x, descale_x, wqa, wqb, wkv, descale_wqa, descale_wqb, descale_wkv,
-        norm_weight_qr, norm_weight_kv, rope_sin, rope_cos, cache_index, kv_cache,
-    )
     graph = torch.npu.NPUGraph()
     with torch.npu.graph(graph, stream=stream, auto_dispatch_capture=False):
-        q, qr, descale_qr = plan.run()
+        q, qr, descale_qr = attn_prologue(
+            x, descale_x, wqa, wqb, wkv, descale_wqa, descale_wqb, descale_wkv,
+            norm_weight_qr, norm_weight_kv, rope_sin, rope_cos, cache_index, kv_cache,
+        )
     graph.replay()
 ```
 
-使用注册入口时，在 capture stream 上调用 `descriptor.runner.prepare(...)` 并持有返回的 plan，然后在图内用同一批输入对象调用 `descriptor.runner(...)`。重放复用输入地址、形状、类型和输出缓冲区。激活等输入内容可以原地更新，重排后的权重和缓存槽位约束由准备时的计划确定。
+重放复用捕获时的输入地址、形状、类型、输出缓冲区与重排后的权重绑定；激活等输入内容可在重放前原地更新。捕获阶段会跳过依赖设备回读的 `cache_index` 唯一性检查。
 
 ## 形状与约束
 
@@ -125,11 +124,11 @@ return q, qr, descale_qr
 
 ## 执行与内存
 
-- `prepare_attn_prologue` 在准备时的流上复用张量绑定和 launch 参数，重复执行覆盖同一组输出。复用期间保持输入存储、索引和权重固定。直接调用算子时各次输出独立。
-- 每卡在设备全局内存缓存最近使用的一组已重排权重及其绑定。单条 950DT 路径约占 49 MiB。T=128 的 256 列 QB 排布与通用路径共用，其他 950DT 形状使用 128 列 QB 排布。28 核的 T=128 与长形状分别使用 112 列和 128 列的首投影权重排布，混用时按需缓存。任一源权重释放后移除缓存，权重版本或执行流变化时重新排布。没有版本计数的 inference tensor 每次重新排布。
-- Ascend 950DT 的专用分块覆盖 32 Cube / 64 Vector 下的 `T=97–1024`，以及 28 Cube / 56 个可用 Vector 下的 `T=128` 和 `T=145–1024`。通用路径按运行时行数处理其余形状，`T=81–96` 且使用 28 个 Cube 时可选用专用 QB 权重排布。
+- 每次直接调用算子都会返回独立的新输出缓冲区；在 `NPUGraph` 捕获内直接调用时，输出和工作区由图内存池管理，重放复用同一组输出。
+- 每卡在设备全局内存缓存最近使用的一组已重排权重及其绑定。单条 950DT 路径约占 49 MiB。T=128 的 256 列 QB 排布与通用路径共用，其他 950DT 形状使用 128 列 QB 排布。28 核的长形状（`T>128`）使用 128 列的首投影权重排布，32 核的 `T>256` 按模式使用 112 列或 224 列的首投影权重排布，`T<=128` 使用 64 列的首投影权重排布，混用时按需缓存。任一源权重释放后移除缓存，权重版本变化时重新排布；跨流复用时按事件同步，避免在图捕获私有池内持久缓存。没有版本计数的 inference tensor 每次重新排布。
+- Ascend 950DT 的专用分块覆盖 32 Cube / 64 Vector 以及 28 Cube / 56 个可用 Vector 下的全部正整数 `T`（`1–128`、`129–256` 与 `>=257` 分阶段调度）。其余核心配置使用通用路径，`T=81–96` 且使用 28 个 Cube 时可选用专用 QB 权重排布。
 - 950DT 固定分块路径从 ND 激活直接搬入 Cube L1。首投影的激活、权重和 scale 双缓冲共占 495 KiB Cube L1，同一组核复用该空间。尾组按有效行读取激活。QB 的末块按 16 行对齐，投影工作区按 128 行取整。补零使用独立 UB 空间，避免覆盖上一组仍在写回的 RoPE 输出。RoPE 与 KV cache 仅处理有效行。L2 由硬件自动管理。
 - Q 的底层存储按 16 行对齐，返回切片只包含有效行。通用路径的 QR 工作区也按 16 行对齐，尾部由同一个 MIX kernel 清零。
 - QR 阶段为每个 Vector 子块分配连续 2 行或 4 行。首投影分段写出后，Vector 重叠计算两段平方和并保持原 RMSNorm 归约顺序。每组归一化值转换一次 FP8，按 32 通道分组紧凑写回。
 - QB 投影在前 256 个 K 通道进入 L1 后即可启动。成对的 128 行输出 tile 复用同一组 QB 权重，L1 环形缓冲预取后续权重，L0C 双缓冲重叠 Cube 与 FIX。FIX 将含 RoPE 的 tile 写为 BF16，Vector 子块处理各自的有效行，只旋转最后 64 列。
-- 32 核的 T=512、768、1024 和 28 核的 T=256–1024 使用分阶段调度。每组 QA/KV 投影写回后即可放行该组 QR 准备。相邻分组反向遍历 QB 列块，末尾不足 256 行的分组也复用上一组留在每核 L1 的权重，并按有效行数选择一个或两个行块。28 核将每个完整分组的首投影划为 2 个行块和 14 个列块，每核负责一块。QB 共使用 495 KiB Cube L1，与首投影复用同一空间。
+- `T>256` 时使用分阶段动态调度，每 16 组（4096 token）插入一次跨核同步并采用乒乓标志位避免计数器溢出。每组 QA/KV 投影写回后即可放行该组 QR 准备，相邻分组反向遍历 QB 列块，尾组复用上一组留在每核 L1 的权重并按有效行数选择一个或两个行块。QB 共使用 495 KiB Cube L1，与首投影复用同一空间。

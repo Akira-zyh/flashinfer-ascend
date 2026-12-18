@@ -3347,6 +3347,11 @@ def _attn_prologue_dt_phased(
                         accum, first_workspace, gates, acc_mutex, l1_reuse, projected_global, projected_local,
                         qa_panel_n, qa_panel_k,
                     )
+                    # Drain the final phase-1 MTE1 wave (am1/bm1) before QB preload reuses L1 b_ptr.
+                    gates[2].lock(pipe=tla.pipes.MTE2)
+                    gates[2].unlock(pipe=tla.pipes.MTE2)
+                    gates[3].lock(pipe=tla.pipes.MTE2)
+                    gates[3].unlock(pipe=tla.pipes.MTE2)
                     if tla.const_expr(padded):
                         _phased_cube_qb_group(
                             0, 1, full_groups, tokens - full_groups * 256, qr8, sqr, q, weight, sw,
@@ -3379,6 +3384,11 @@ def _attn_prologue_dt_phased(
                             accum, first_workspace, gates, acc_mutex, l1_reuse, projected_global, projected_local,
                             qa_panel_n, qa_panel_k,
                         )
+                    # Drain the final phase-1 MTE1 wave (am1/bm1) before QB preload reuses L1 b_ptr.
+                    gates[2].lock(pipe=tla.pipes.MTE2)
+                    gates[2].unlock(pipe=tla.pipes.MTE2)
+                    gates[3].lock(pipe=tla.pipes.MTE2)
+                    gates[3].unlock(pipe=tla.pipes.MTE2)
                     for stage in tla.range_constexpr(5):
                         panel = tla.make_tensor(b_ptr + stage * 32768, qb_layout)
                         scale = tla.make_tensor(sb_ptr + stage * 1024, qb_scale_layout)

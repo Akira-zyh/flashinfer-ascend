@@ -178,6 +178,9 @@ def test_graph_capture_replay_matches_eager(monkeypatch):
         graph, stream=capture_stream, auto_dispatch_capture=False
     ):
         captured = descriptor.runner(*args)
+    # Without a prepare plan the output buffer is allocated inside capture and
+    # is only filled when the graph replays.
+    graph.replay()
     torch.npu.synchronize()
     assert torch.count_nonzero(captured).item() == 0
 

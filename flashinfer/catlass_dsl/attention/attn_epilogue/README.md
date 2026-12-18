@@ -91,37 +91,34 @@ out = cast_bf16(mx_matmul(yq, yscale, wob, descale_wob))
 
 ## 图模式
 
-图录制前先用固定输入完成 prepared 创建和一次 warmup，再在调用方的
-`torch.npu.graph` 中仅录制 launch：
+图模式调用与 eager 相同，直接调用 `run`（或注册的 runner），不需要额外的
+prepare 步骤。建议在录制前先做一次 eager 调用，让编译 artifact 进入缓存，
+避免在 capture 期间触发编译：
 
 ```python
-from flashinfer.catlass_dsl.attention.attn_epilogue.attn_epilogue import (
-    prepare_attn_epilogue,
-)
+from flashinfer.catlass_dsl.attention.attn_epilogue.attn_epilogue import run
 
-prepared = prepare_attn_epilogue(
-    x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos
-)
+run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos)  # 编译并预热
+
 graph = torch.npu.NPUGraph()
 with torch.npu.graph(graph, stream=capture_stream, auto_dispatch_capture=False):
-    out = prepared.run()
+    out = run(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos)
 
 graph.replay()
 torch.npu.synchronize()
 ```
 
-`prepared.run()` 复用固定输入绑定、私有 workspace、编译 artifact 和输出
-存储。图重放只重新执行 device kernel，不执行 Python 侧 planning、tiling、
-DLPack 绑定或 allocation。重放复用同一输入地址和输出地址；调用方可在
-capture 后原地更新这些固定 tensor 的内容再 replay。
-
-也可通过注册的 runner 使用同一计划：
+通过注册的 runner 也是同样的形式：
 
 ```python
-runner.prepare(*inputs)
 with torch.npu.graph(graph):
-    out = runner(*inputs)
+    out = runner(x, woa, wob, descale_woa, descale_wob, rope_sin, rope_cos)
 ```
+
+每次调用都会在调用流上分配新的输出并下发 kernel；图重放只重新执行 capture
+时录下的 device kernel，不执行 Python 侧 planning、tiling 或 DLPack 绑定。
+重放复用同一输入地址和输出地址；调用方可在 capture 后原地更新这些固定
+tensor 的内容再 replay。
 
 图模式注册能力为 `CAPTURE_SAFE`，不需要 replay 参数更新。输入 tensor
 地址、shape、dtype 和 stream 设备必须在 capture 与 replay 间保持不变。

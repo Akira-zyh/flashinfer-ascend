@@ -1189,9 +1189,13 @@ class AttentionEpilogue:
         ub_acc = tla.recast_ptr(scratch_y, dtype=BF16 if bf16_fixpipe else F32)
         waves = p.m_tiles if p.x_wave else 1
         tasks_per_wave = tiles1 if p.x_wave else p.m_tiles * tiles1
+        # Cross-core flag ids are capped at 16 per mode. Long rows reuse a bounded
+        # ring of activation/output flags instead of one flag per wave (each id's
+        # counter holds up to 15 pending sets, and ring slots stay far below that).
+        ring_x = 4 if waves > 4 else waves
         ready_x = [[tla.cross_flag(f"activation_wave_{wave}_slab_{slab}")
                     for slab in tla.range_constexpr(p.x_slabs)]
-                   for wave in tla.range_constexpr(waves)]
+                   for wave in tla.range_constexpr(ring_x)]
         if tla.const_expr(grouped_input):
             ready_x_prefix = [tla.cross_flag(f"activation_prefix_slab_{slab}")
                               for slab in tla.range_constexpr(p.x_slabs)]
@@ -1201,7 +1205,7 @@ class AttentionEpilogue:
             # The first two input groups feed the cores that also take a W1 tail.
             ready_x_prefix_by_row = [
                 [tla.cross_flag(f"row_{wave}_prefix_{slab}") for slab in tla.range_constexpr(p.x_slabs)]
-                for wave in tla.range_constexpr(waves)
+                for wave in tla.range_constexpr(ring_x)
             ]
         publish_prefix = grouped_input or p.balance_first
         async_publish = (p.overlap_projections or p.large_m_prefix or p.row_pipeline
@@ -1220,8 +1224,9 @@ class AttentionEpilogue:
         else:
             prefix_tasks = 28 if p.large_m_prefix else 16
         y_parts = p.m_tiles * row_y_parts if p.row_pipeline else (2 if publish_prefix else 1)
+        ring_y = 4 if y_parts > 4 else y_parts
         ready_y = [tla.cross_flag(f"projection_part_{part}")
-                   for part in tla.range_constexpr(y_parts)]
+                   for part in tla.range_constexpr(ring_y)]
         drained = tla.cross_flag("gemm1_drained")
         ub_free = tla.cross_flag("gemm1_ub_free")
         core = tla.arch.block_idx()
@@ -1245,9 +1250,9 @@ class AttentionEpilogue:
                 for x_wave in tla.range_constexpr(waves):
                     for slab_id in tla.range_constexpr(p.x_slabs):
                         _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, x_wave, 0, 2)
-                        _publish(ready_x_prefix_by_row[x_wave][slab_id], async_publish, core < 8)
+                        _publish(ready_x_prefix_by_row[x_wave % ring_x][slab_id], async_publish, core < 8)
                         _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, x_wave, 2, 6)
-                        _publish(ready_x[x_wave][slab_id], async_publish, core >= 8 or core // 4 == x_wave)
+                        _publish(ready_x[x_wave % ring_x][slab_id], async_publish, core >= 8 or core // 4 == x_wave)
             elif tla.const_expr(p.large_m_prefix or p.group_prefix_32):
                 if tla.const_expr(p.group_prefix_32 and p.rows == 256):
                     for slab_id in tla.range_constexpr(p.x_slabs):
@@ -1272,7 +1277,7 @@ class AttentionEpilogue:
                             _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, x_wave, early_x_groups, p.groups - early_x_groups)
                         else:
                             _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, x_wave, 0, p.groups)
-                        _publish(ready_x[x_wave][slab_id], async_publish)
+                        _publish(ready_x[x_wave % ring_x][slab_id], async_publish)
 
             f8 = tla.recast_ptr(scratch_y + accumulator_bytes, dtype=FP8)
             e8 = tla.recast_ptr(scratch_y + accumulator_bytes + ep_elems, dtype=E8)
@@ -1284,7 +1289,7 @@ class AttentionEpilogue:
                 if tla.const_expr(stagger_vec and part + 1 < waves):
                     for slab_id in tla.range_constexpr(p.x_slabs):
                         _prepare_x(x, sin, cos, aq, asc, scratch, p, slab_id, part + 1, 0, p.groups)
-                        _publish(ready_x[part + 1][slab_id], async_publish)
+                        _publish(ready_x[(part + 1) % ring_x][slab_id], async_publish)
                 first_wave = part // row_y_parts if p.row_pipeline else 0
                 last_wave = first_wave + 1 if p.row_pipeline else waves
                 for y_wave in tla.range_constexpr(first_wave, last_wave):
@@ -1315,9 +1320,9 @@ class AttentionEpilogue:
                 if tla.const_expr(part + 1 == y_parts):
                     tla.wait_flag(written)
                 if tla.const_expr(wide_rows):
-                    _publish(ready_y[part], async_publish, full_row_output or core >= 8 or core // 4 == part)
+                    _publish(ready_y[part % ring_y], async_publish, full_row_output or core >= 8 or core // 4 == part)
                 else:
-                    _publish(ready_y[part], async_publish)
+                    _publish(ready_y[part % ring_y], async_publish)
 
         with tla.cube():
             a0 = tla.allocate(padded_m * max(l0_slots1 * p.l0k, l0_slots2 * p.l0k2),
@@ -1342,7 +1347,7 @@ class AttentionEpilogue:
             for a_wave in tla.range_constexpr(waves):
                 if core >= tasks_per_wave:
                     for idle_slab in tla.range_constexpr(p.x_slabs):
-                        tla.cross_core_wait_flag(ready_x[a_wave][idle_slab], tla.pipes.MTE2)
+                        tla.cross_core_wait_flag(ready_x[a_wave % ring_x][idle_slab], tla.pipes.MTE2)
                 cube_first = (core + cores - 4 * a_wave) % cores if wide_rows else core
                 for slot in tla.range(cube_first, tasks_per_wave, cores):
                     first_local = core if wide_rows and slot == cube_first else slot
@@ -1363,18 +1368,18 @@ class AttentionEpilogue:
                             reuse_scales = core >= 4 and slot == cube_first
                         if g < 2:
                             _project_intermediate(acc, ub_acc, aquant, ascale, w1, s1, bufs, flags,
-                                                  ready_x_prefix_by_row[a_wave], ub_free, first_complete,
+                                                  ready_x_prefix_by_row[a_wave % ring_x], ub_free, first_complete,
                                                   tla.as_numeric(True), first_task != core,
                                                   c, m, n1, p, l0_slots1, bf16_fixpipe, cached_scales=reuse_scales, acc_free=acc_free)
                         else:
                             _project_intermediate(acc, ub_acc, aquant, ascale, w1, s1, bufs, flags,
-                                                  ready_x[a_wave], ub_free, first_complete,
+                                                  ready_x[a_wave % ring_x], ub_free, first_complete,
                                                   tla.as_numeric(True), first_task != core,
                                                   c, m, n1, p, l0_slots1, bf16_fixpipe, cached_scales=reuse_scales, acc_free=acc_free)
                     elif tla.const_expr(p.large_m_prefix or p.group_prefix_32):
                         for group_part in tla.range_constexpr(2):
                             if (first_local < prefix_tasks) == (group_part == 0):
-                                part_ready = ready_x_prefix if group_part == 0 else ready_x[a_wave]
+                                part_ready = ready_x_prefix if group_part == 0 else ready_x[a_wave % ring_x]
                                 band_layout = p.prefix_bands if group_part == 0 else p.suffix_bands
                                 group_start = 0 if group_part == 0 else prefix_tasks
                                 group_first = tla.as_numeric(True) if p.large_m_prefix else first_local < group_start + cores
@@ -1396,7 +1401,7 @@ class AttentionEpilogue:
                         for cube_variant in tla.range_constexpr(len(widths)):
                             if tla.const_expr(len(widths) == 1):
                                 _project_intermediate(acc, ub_acc, aquant, ascale, w1, s1, bufs, flags,
-                                                      ready_x[a_wave], ub_free, first_complete,
+                                                      ready_x[a_wave % ring_x], ub_free, first_complete,
                                                       slot == cube_first, first_task != core,
                                                       c, m, widths[cube_variant], p, l0_slots1,
                                                       bf16_fixpipe, p.prefix_bands, acc_free=acc_free,
@@ -1409,7 +1414,7 @@ class AttentionEpilogue:
                                     if not split_middle or (g < early_x_groups) == (side == 0):
                                         prefix_variant = 2 if p.balance_first else 0
                                         prefix_group = side == 0 if split_middle else grouped_input and cube_variant == prefix_variant
-                                        ready_group = ready_x_prefix if prefix_group else ready_x[a_wave]
+                                        ready_group = ready_x_prefix if prefix_group else ready_x[a_wave % ring_x]
                                         bands = p.prefix_bands if prefix_group else p.suffix_bands
                                         first_for_group = p.overlap_projections or first_local == core
                                         if tla.const_expr(single_row):
@@ -1442,7 +1447,7 @@ class AttentionEpilogue:
                 # Leave L2 capacity for X and Y when W2 streams the widest row tiles.
                 bypass_weights = (p.large_m_prefix or (False)
                                   or (p.group_prefix_32 and p.rows > 240 and p.rows != 256))
-                ready_out = ([ready_y[out_wave * row_y_parts + part]
+                ready_out = ([ready_y[(out_wave * row_y_parts + part) % ring_y]
                               for part in tla.range_constexpr(row_y_parts)]
                              if p.row_pipeline else ready_y)
                 stage_prefix = row_y_prefix if full_row_output else prefix_k
